@@ -180,7 +180,7 @@ async function handleRequest(request, response) {
       if (new Set(serials).size !== serials.length) throw new Error('同一批次不能重复使用同一个 Profile');
       if (serials.some(serial => busyProfiles.has(serial))) throw new Error('该 Profile 正在执行任务，请等待结束');
       if (purchase && serials.some(serial => paidProfiles.has(serial))) throw new Error('存在已付款的 Profile，请取消勾选充值后运行附加功能');
-      if (purchase && serials.some(serial => paidProfiles.needsReview(serial))) throw new Error('存在支付结果待核实的 Profile，请先核对账单，不能直接重复充值');
+      // 待核实记录用于展示，不再拦截用户主动提交的新任务；仍保持运行中 Profile 互斥。
       const jobId = crypto.randomUUID();
       const resultToken = privateResults.create(jobId);
       const job = {stopped:false, rowControls:new Map()};

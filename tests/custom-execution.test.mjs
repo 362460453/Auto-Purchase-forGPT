@@ -53,7 +53,7 @@ test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加
  let server=(await readFile(new URL('../server.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'').replace("fileURLToPath(new URL('.', import.meta.url))","'/tmp/fixture'");
  const calls=[];const c=vm.createContext({...path,createPaidProfiles,createJobResults,resolveProSelection,resolveAdditionalOptions,process:{env:{},on(){}},crypto:{randomUUID},readdir:async()=>[],mkdir:async()=>{},appendFile:async()=>{},http:{createServer:()=>({listen(){}})},console,
   runUpgradeJob:async input=>{calls.push({kind:'purchase',input});return[];},runAdditionalJob:async input=>{calls.push({kind:'single',input});return[];},runAdditionalBatch:async input=>{calls.push({kind:'additional',input});return[];}});
- await vm.runInContext(`(async()=>{${server}\nglobalThis.handle=handleRequest;globalThis.markPaid=serial=>paidProfiles.capture({type:'row_payment_confirmed',serialNumber:serial});})()`,c);
+ await vm.runInContext(`(async()=>{${server}\nglobalThis.handle=handleRequest;globalThis.markPaid=serial=>paidProfiles.capture({type:'row_payment_confirmed',serialNumber:serial});globalThis.markReview=serial=>paidProfiles.capture({type:'row_cancelled',serialNumber:serial,paymentReviewRequired:true});})()`,c);
  async function request(input,url='/api/jobs'){
   let code,body;const req={method:'POST',url,headers:{},async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify(input));}};
   await c.handle(req,{writeHead:n=>code=n,end:text=>body=JSON.parse(text)});await new Promise(r=>setImmediate(r));return{code,body};
@@ -65,6 +65,7 @@ test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加
  assert.equal((await request({rows:[row],additionalOptions:['invoice']})).code,202);assert.equal(calls.at(-1).kind,'purchase');
  assert.equal((await request({rows:[row],purchase:false,additionalOptions:[]})).code,400);
  assert.equal((await request({rows:[row],purchase:'false',additionalOptions:[]})).code,400);
+ c.markReview('review');assert.equal((await request({rows:[{...row,adsPowerSerialNumber:'review'}],purchase:true,additionalOptions:[]})).code,202);assert.equal(calls.at(-1).kind,'purchase');
  c.markPaid('paid');assert.equal((await request({rows:[{...row,adsPowerSerialNumber:'paid'}],purchase:true,additionalOptions:[]})).code,400);
  assert.equal((await request({rows:[{...row,adsPowerSerialNumber:'paid'}],purchase:false,additionalOptions:['screenshot']})).code,202);
  assert.equal((await request({row,option:'screenshot'},'/api/jobs/additional')).code,202);assert.equal(calls.at(-1).input.paymentConfirmed,false);

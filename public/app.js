@@ -143,10 +143,12 @@ function canRetryRow(index) {
   const state = rowStates[index] || {};
   if(jobRunning||!hasExecutionSelection()||state.status==='执行中')return false;
   if(!purchaseSelected())return Boolean(rows[index]);
-  return !state.paymentConfirmed&&!state.paymentReviewRequired&&state.status!=='待核实'&&(state.status!=='已完成'||state.executionMode==='additional');
+  // 待核实只保留结果提示，按用户要求允许主动重新启动；已确认付款仍走原有附加功能入口。
+  return !state.paymentConfirmed&&(state.status!=='已完成'||state.executionMode==='additional');
 }
 function retryIndexes() {
-  const indexes=purchaseSelected()?failedIndexes:rowStates.flatMap((state,index)=>state?.additionalStatus==='failed'?[index]:[]);
+  const indexes=purchaseSelected()?[...new Set([...failedIndexes,...rowStates.flatMap((state,index)=>state?.paymentReviewRequired?[index]:[])])]
+    :rowStates.flatMap((state,index)=>state?.additionalStatus==='failed'?[index]:[]);
   return indexes.filter(index=>canRetryRow(index));
 }
 
@@ -204,7 +206,7 @@ async function recoverPaidRows() {
     if (!record) return;
     if (record.paymentReviewRequired) {
       rowStates[index] = {...rowStates[index], paymentReviewRequired:true, status:'待核实',
-        reason:'付款已提交但结果未确认，请先核对账单，禁止直接重复充值', subscriptionType:record.subscriptionType};
+        reason:'上次付款已提交但结果未确认，可手动重试；请留意账单是否已扣款', subscriptionType:record.subscriptionType};
       failedIndexes = failedIndexes.filter(item => item !== index);
       return;
     }
@@ -275,7 +277,33 @@ $('#recharge-type').addEventListener('change', (event) => {
   $('#export-results').disabled = true;
   $('#activity').textContent = rechargeType === 'ads' ? '当前为 AdsPower 充值' : '当前为谷歌无痕模式充值';
 });
-$('#csv-file').addEventListener('change', async (event) => { try { const importedRows = csvRows(await event.target.files[0].text(), rechargeType); if (!importedRows.length) throw new Error('CSV 没有账号记录'); if (importedRows.length > 100) throw new Error('单次最多支持 100 条记录'); activeResultAccess = null; resultAccesses = []; rows = bindBillingAddresses(importedRows, $('#billing-state').value); rowStates.length = rows.length; rowStates.fill({}); failedIndexes = []; await recoverPaidRows(); $('#file-name').textContent = `${event.target.files[0].name} · ${rows.length} 条 · ${rechargeType === 'ads' ? 'AdsPower' : '谷歌无痕模式'} · ${$('#billing-state').selectedOptions[0].textContent}`; $('#validation').hidden = true; renderRows(); } catch (error) { rows = []; rowStates.length = 0; failedIndexes = []; renderRows(); $('#validation').hidden = false; $('#validation').textContent = error.message; $('#start').disabled = true; } });
+$('#csv-file').addEventListener('change', async (event) => {
+  const file = event.target.files?.[0];
+  // 先保留 File 再清空选择器，同一个文件下一次也会触发 change；取消选择不清空已有任务。
+  event.target.value = '';
+  if (!file || jobRunning) return;
+  try {
+    const importedRows = csvRows(await file.text(), rechargeType);
+    if (!importedRows.length) throw new Error('CSV 没有账号记录');
+    if (importedRows.length > 100) throw new Error('单次最多支持 100 条记录');
+    activeResultAccess = null;
+    resultAccesses = [];
+    rows = bindBillingAddresses(importedRows, $('#billing-state').value);
+    rowStates.length = rows.length;
+    rowStates.fill({});
+    failedIndexes = [];
+    await recoverPaidRows();
+    $('#file-name').textContent = `${file.name} · ${rows.length} 条 · ${rechargeType === 'ads' ? 'AdsPower' : '谷歌无痕模式'} · ${$('#billing-state').selectedOptions[0].textContent}`;
+    $('#validation').hidden = true;
+    renderRows();
+  } catch (error) {
+    rows = []; rowStates.length = 0; failedIndexes = [];
+    renderRows();
+    $('#validation').hidden = false;
+    $('#validation').textContent = error.message;
+    $('#start').disabled = true;
+  }
+});
 $('#download-template').addEventListener('click', (event) => {
   event.preventDefault();
   const columns = csvColumns[rechargeType] || csvColumns.ads;
@@ -368,6 +396,7 @@ events.onmessage = (event) => {
     if (['row_succeeded', 'row_failed', 'row_cancelled', 'additional_finished'].includes(payload.type)) previous.rowStopRequested = false;
     if (payload.type === 'row_payment_confirmed') {
       previous.paymentConfirmed = true;
+      previous.paymentReviewRequired = false;
       previous.subscriptionType = payload.subscriptionType || previous.subscriptionType;
     }
     if (['additional_started', 'additional_progress', 'additional_finished'].includes(payload.type)) {
@@ -396,7 +425,7 @@ events.onmessage = (event) => {
       rowStates[payload.index]=mergeAdditionalResult(previous,payload,previous.additionalOptions||[],payload.jobId);
     }
     if (payload.type === 'row_succeeded') {
-      rowStates[payload.index]={...mergeAdditionalResult(previous,payload,previous.additionalOptions||[],payload.jobId),paymentConfirmed:true,status:'已完成',reason:'',completedAt:payload.timestamp};
+      rowStates[payload.index]={...mergeAdditionalResult(previous,payload,previous.additionalOptions||[],payload.jobId),paymentConfirmed:true,paymentReviewRequired:false,status:'已完成',reason:'',completedAt:payload.timestamp};
       failedIndexes = failedIndexes.filter((index) => index !== payload.index);
     }
     if (payload.type === 'row_cancelled') {

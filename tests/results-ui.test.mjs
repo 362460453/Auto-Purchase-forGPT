@@ -306,19 +306,20 @@ test('终止请求网络失败允许重新操作，独立 CPA 终止保留付款
   assert.equal(vm.runInContext('canStopRow(0)',context),false);
 });
 
-test('支付待核实行不能单行重试、全量启动或从本行继续，重新导入仍保留保护',async()=>{
+test('支付待核实允许手动重试和从本行继续，重新导入保留提示但不锁定',async()=>{
   const {context}=uiFixture();
   vm.runInContext("rows=[{adsPowerSerialNumber:'review'},{adsPowerSerialNumber:'next'}];rowStates.push({status:'待核实',paymentReviewRequired:true},{});",context);
-  assert.equal(vm.runInContext('canRetryRow(0)',context),false);
+  assert.equal(vm.runInContext('canRetryRow(0)',context),true);
+  assert.deepEqual(Array.from(vm.runInContext('retryIndexes()',context)),[0]);
   let posted;
   context.fetch=async(url,init)=>url==='/api/jobs'
     ? (posted=JSON.parse(init.body),{ok:true,json:async()=>({jobId:'new',resultToken:'token'})})
     : {ok:true,json:async()=>[{serialNumber:'review',paymentReviewRequired:true}]};
-  await vm.runInContext('startFromRow(0)',context);assert.deepEqual(posted.rows.map(row=>row.__uiIndex),[1]);
+  await vm.runInContext('startFromRow(0)',context);assert.deepEqual(posted.rows.map(row=>row.__uiIndex),[0,1]);
   vm.runInContext('jobRunning=false;rowStates[0]={}',context);
   await vm.runInContext('recoverPaidRows()',context);
   assert.equal(vm.runInContext('rowStates[0].status',context),'待核实');assert.equal(vm.runInContext('canRunAdditional(0)',context),true);
-  assert.equal(vm.runInContext('canRetryRow(0)',context),false);
+  assert.equal(vm.runInContext('canRetryRow(0)',context),true);
 });
 
 test('单项发票下载只传账号及 Profile，按原批次保存 PDF，失败保留旧文件和 Key',async()=>{
@@ -386,4 +387,27 @@ test('充值可单独运行；无执行项时禁用启动；附加完成后仍�
  vm.runInContext("rowStates[0]={paymentReviewRequired:true,status:'待核实'}",context);
  context.payload={type:'additional_finished',index:0,option:'screenshot',purchase:false,paymentConfirmed:false,screenshotStatus:'completed'};
  vm.runInContext('events.onmessage({data:JSON.stringify(payload)})',context);assert.equal(vm.runInContext('rowStates[0].status',context),'待核实');
+});
+
+
+test('同一个文件可重新导入，取消文件选择保留当前任务，待核实不锁住启动',async()=>{
+  const {context,handlers,elements}=uiFixture();
+  context.crypto={getRandomValues:array=>array.fill(0)};
+  context.fetch=async()=>({ok:true,json:async()=>[{serialNumber:'review',paymentReviewRequired:true}]});
+  const file={name:'fixture.csv',text:async()=> 'adsPowerSerialNumber,email\nreview,fixture@example.invalid'};
+  for(let i=0;i<2;i++){
+    const target={files:[file],value:'same-file.csv'};
+    await handlers.get('#csv-file:change')({target});
+    assert.equal(target.value,'');
+    assert.equal(vm.runInContext('rows.length',context),1);
+    assert.equal(vm.runInContext('rowStates[0].status',context),'待核实');
+    assert.equal(elements.get('#start').disabled,false);
+    assert.equal(elements.get('#retry-failed').disabled,false);
+    assert.match(elements.get('#file-name').textContent,/fixture.csv/);
+  }
+  await handlers.get('#csv-file:change')({target:{files:[],value:''}});
+  assert.equal(vm.runInContext('rows.length',context),1);
+  vm.runInContext("events.onmessage({data:JSON.stringify({type:'row_payment_confirmed',index:0,subscriptionType:'Pro / $200 / 月'})})",context);
+  assert.equal(vm.runInContext('rowStates[0].paymentReviewRequired',context),false);
+  assert.equal(vm.runInContext('canRetryRow(0)',context),false);
 });

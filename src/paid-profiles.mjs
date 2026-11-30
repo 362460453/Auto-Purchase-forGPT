@@ -5,7 +5,7 @@ export function createPaidProfiles(events = []) {
   const capture = event => {
     if (event.type === 'row_cancelled' && event.paymentReviewRequired && event.serialNumber) {
       const key = String(event.serialNumber).trim();
-      // 人工终止不能撤销已提交的付款，刷新或热更新后也必须阻止误充值。
+      // 人工终止不能撤销已提交的付款；保留待核实提示，但不禁止用户主动重新提交。
       if (!paid.has(key)) review.set(key, {serialNumber:key, subscriptionType:event.subscriptionType || '', paymentReviewRequired:true});
       return;
     }

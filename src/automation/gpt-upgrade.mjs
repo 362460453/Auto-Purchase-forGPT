@@ -1365,7 +1365,7 @@ async function clickSubscribeAndAwaitResult(page, debugPort, onStep = () => {}, 
         if (point.x < 0 || point.x > current.viewport.width) return false;
         if (!button.point || Math.abs(point.x - button.point.x) > 4 || Math.abs(point.y - button.point.y) > 4) return false;
         assertTaskActive();
-        // 鼠标提交开始后就可能扣款，中途终止不能当作未支付；结果未确认时禁止直接重跑充值。
+        // 鼠标提交开始后就可能扣款，中途终止不能当作未支付；结果未确认时记录待核实提示。
         proofContext.onPaymentSubmitted?.();
         await mouseClick(page, point);
         return true;
@@ -2429,7 +2429,7 @@ export async function runUpgradeJob({
         return { index: uiIndex, serialNumber, status: 'succeeded', ...proof };
       }
       const paymentReviewRequired = stopped && paymentSubmitted;
-      const reason = `${currentStep}${stopped ? '已终止' : '失败'}：${cause}${paymentReviewRequired ? '；付款已提交但结果未确认，请先核对账单，禁止直接重复充值' : ''}`;
+      const reason = `${currentStep}${stopped ? '已终止' : '失败'}：${cause}${paymentReviewRequired ? '；付款已提交但结果未确认，可手动重试；请留意账单是否已扣款' : ''}`;
       // 排队取消和主动终止都不计入批量失败重试；支付已提交时单独保留待核实记录。
       onEvent({ type: stopped ? 'row_cancelled' : 'row_failed', index: uiIndex, serialNumber,
         paymentReviewRequired, subscriptionType:`${product} / ${selection.label}`,
