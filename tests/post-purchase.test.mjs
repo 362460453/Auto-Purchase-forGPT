@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { resolveAdditionalOptions, completePostPurchase, initialPostPurchaseResult, interruptedPostPurchaseResult } from '../src/automation/post-purchase.mjs';
 import { resolveProSelection } from '../src/automation/pro-plans.mjs';
-import { buildResultsCsv } from '../public/task-export.js';
+import { buildResultsRows } from '../public/task-export.js';
 
 test('旧客户端默认截图，显式空选项跳过，预留功能不能假成功', () => {
   assert.deepEqual(resolveAdditionalOptions(), ['screenshot']);
@@ -99,17 +99,17 @@ test('选中截图等待完成，失败及超时均保留已付款成功状态',
   }
 });
 
-test('结果 CSV 保留套餐快照和特殊字符，空 CPA/2FA，不包含支付资料', () => {
-  const csv = buildResultsCsv([
+test('Excel 结果保留套餐快照和特殊字符，空 CPA/2FA，不包含支付资料', () => {
+  const records = buildResultsRows([
     {email:'test@example.invalid', password:'a,"b\nc', cardNumber:'CARD-MUST-NOT-EXPORT', billingAddressLine1:'ADDRESS-MUST-NOT-EXPORT', cpa:'DO-NOT-INVENT', '2fa':'DO-NOT-INVENT'},
     {email:'pending@example.invalid', password:'plain'},
   ], [{status:'已完成', subscriptionType:'Pro / $100 / 月', screenshotStatus:'skipped', completedAt:'2026-11-20T00:00:00Z'}], 'Pro / $500 / 月');
-  assert.ok(csv.startsWith('\uFEFF"邮箱","密码","订阅类型","cpa","2fa"'));
-  assert.ok(csv.includes('"a,""b\nc","Pro / $100 / 月","",""'));
-  assert.ok(csv.includes('"pending@example.invalid","plain","Pro / $500 / 月"'));
-  assert.ok(csv.includes('"已完成","","未勾选"'));
-  assert.ok(!/MUST-NOT-EXPORT|DO-NOT-INVENT/.test(csv));
-  assert.ok(csv.endsWith('\r\n'));
+  assert.deepEqual(records[0].slice(0,5), ['邮箱','密码','订阅类型','cpa','2fa']);
+  assert.equal(records[1][1], 'a,"b\nc');
+  assert.deepEqual(records[1].slice(2,5), ['Pro / $100 / 月','','']);
+  assert.deepEqual(records[2].slice(0,3), ['pending@example.invalid','plain','Pro / $500 / 月']);
+  assert.deepEqual(records[1].slice(6,9), ['已完成','','未勾选']);
+  assert.ok(!/MUST-NOT-EXPORT|DO-NOT-INVENT/.test(JSON.stringify(records)));
 });
 
 test('付款未确认时也受整条任务 10 分钟上限限制，不能因步骤文字标成成功', async () => {

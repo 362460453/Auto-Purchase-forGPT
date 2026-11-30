@@ -62,6 +62,7 @@ async function runFlow(amount,{wrongDue=false,ignoreSelection=false}={}){
   }};
   context.connectChatGptPage=async()=>page;
   context.fillLoginIfNeeded=async()=>{};
+  context.ensurePersonalPlanType=async()=>{};
   context.readHomeUpgradeEntry=async()=>({text:'Upgrade',region:'top-right'});
   context.clickAndConfirm=async(_page,text)=>{if(text==='See all plans')seeAllClicks++;else phase='pricing';};
   context.evaluate=async(_page,expression)=>{

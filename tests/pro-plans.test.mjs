@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
-import { resolveProSelection, inspectPricingPage, inspectProPricingCard, inspectProCheckout, inspectCheckoutSubmitButton } from '../src/automation/pro-plans.mjs';
+import { resolveProSelection, inspectPersonalPlanType, inspectPricingPage, inspectProPricingCard, inspectProCheckout, inspectCheckoutSubmitButton } from '../src/automation/pro-plans.mjs';
 
 const upgradeSource = (await readFile(new URL('../src/automation/gpt-upgrade.mjs', import.meta.url), 'utf8'))
   .replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
@@ -17,6 +17,7 @@ test('See all plans 后 Pro 延迟 90 秒仍继续，未加载只在整行上限
     context.connectChatGptPage = async () => page;
     context.evaluate = async () => ({origin:'https://chatgpt.com', pathname:'/', hash:'', ready:true});
     context.fillLoginIfNeeded = async () => {};
+    context.ensurePersonalPlanType = async () => {};
     context.readHomeUpgradeEntry = async () => ({text:'Upgrade', region:'top-right'});
     context.readPricingModalState = async () => true;
     context.clickExactText = async (_page, text) => {
@@ -269,4 +270,70 @@ test('14643 无规格按钮的 Pro 入口转到配置页，部分加载或禁用
     assert.equal(readPricing(amount, pricingFixture({optionAmounts:[], duplicateCard:true})), null);
     assert.equal(readPricing(amount, pricingFixture({optionAmounts:[], frequency:'/ year'})), null);
   }
+});
+
+function personalFixture({selected='Business', duplicate=false, disabled=false, absent=false, path='/#pricing'} = {}) {
+  const node = (text, checked) => ({innerText:text, disabled,
+    getAttribute:key=>key==='aria-checked'?String(checked):null,
+    getBoundingClientRect:()=>({left:text==='Personal'?100:200,top:100,width:80,height:40})});
+  const radios = [node('Personal',selected==='Personal'||selected==='both'),node('Business',selected==='Business'||selected==='both')];
+  const group = {...node('Plan type',false),querySelectorAll:()=>radios};
+  return {location:new URL(path,'https://chatgpt.com'),innerWidth:1200,innerHeight:800,
+    getComputedStyle:()=>({visibility:'visible'}),document:{querySelectorAll:selector=>{
+      assert.equal(selector,'[role="radiogroup"][aria-label="Plan type"]');
+      return absent?[]:[group,...(duplicate?[group]:[])];
+    }}};
+}
+
+test('14442 Plan type 精确命中 Personal，必须唯一选中且排除 Business/其他页面',()=>{
+  const read=options=>vm.runInNewContext(`(${inspectPersonalPlanType.toString()})()`,personalFixture(options));
+  assert.equal(read().selected,false);
+  assert.equal(read().point.x,140);
+  assert.equal(read({selected:'Personal'}).selected,true);
+  assert.equal(read({selected:'Personal',path:'/plans'}).selected,true);
+  assert.equal(read({selected:'both'}).selected,false);
+  assert.equal(read({disabled:true}).enabled,false);
+  for(const options of [{duplicate:true},{absent:true},{path:'/'},{path:'/checkout/example'},{path:'https://example.com/#pricing'}])assert.equal(read(options),null);
+});
+
+test('Personal 已选则跳过，Business 切回并确认；吞点击只补一次，延迟加载共享整行预算',async()=>{
+  for(const scenario of ['already','business','swallowed','delayed','missing','never-selected']){
+    let clock=0, selected=scenario==='already', clicks=0;
+    const context=vm.createContext({AsyncLocalStorage,AbortController,inspectPersonalPlanType,
+      Date:{now:()=>clock},setTimeout:(fn,ms)=>{clock+=ms;fn();}});
+    vm.runInContext(upgradeSource,context);
+    context.evaluate=async(_page,expression)=>vm.runInNewContext(expression,personalFixture({
+      selected:selected?'Personal':'Business',absent:scenario==='missing'||(scenario==='delayed'&&clock<90000)}));
+    const page={command:async(method,params)=>{
+      assert.equal(method,'Input.dispatchMouseEvent');
+      if(params.type==='mouseReleased'){
+        assert.equal(params.x,140);
+        clicks++;
+        if(scenario!=='never-selected'&&(scenario!=='swallowed'||clicks===2))selected=true;
+      }
+    }};
+    const work=()=>context.runWithTaskBudget(()=>context.ensurePersonalPlanType(page),()=>clock<600000,600000);
+    if(['missing','never-selected'].includes(scenario)){
+      await assert.rejects(work,/超过 10 分钟/);
+      assert.ok(clock>=600000);
+    }else await work();
+    assert.equal(clicks,['already','missing'].includes(scenario)?0:['swallowed','never-selected'].includes(scenario)?2:1);
+    if(scenario==='delayed')assert.ok(clock>=90000);
+  }
+});
+
+test('购买入口必须先确认 Personal；未确认时不能寻找套餐或进入支付',async()=>{
+  let clock=0, checks=0;
+  const context=vm.createContext({AsyncLocalStorage,AbortController,Date:{now:()=>clock},setTimeout:(fn,ms)=>{clock+=ms;fn();}});
+  vm.runInContext(upgradeSource,context);
+  context.connectChatGptPage=async()=>({command:async()=>({}),close(){}});
+  context.evaluate=async()=>({origin:'https://chatgpt.com',pathname:'/',hash:'',ready:true});
+  context.fillLoginIfNeeded=async()=>{};
+  context.readHomeUpgradeEntry=async()=>({text:'Upgrade',region:'top-right'});
+  context.clickAndConfirm=async()=>{};
+  context.ensurePersonalPlanType=async()=>{checks++;throw Error('personal-not-confirmed');};
+  context.readProCard=async()=>{throw Error('must-not-select-plan');};
+  context.fillStripeCard=async()=>{throw Error('must-not-fill-card');};
+  await assert.rejects(context.openChatGptAndPreparePayment({debugPort:1},{},'Pro',{amount:'200'},()=>{},()=>{},()=>{}),/personal-not-confirmed/);
+  assert.equal(checks,1);
 });

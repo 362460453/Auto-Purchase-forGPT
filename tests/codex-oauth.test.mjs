@@ -7,7 +7,7 @@ import { createCodexFlow, claimCodexCallback, codexExchangeBody, buildCodexJson,
 import { createCodexDriver } from '../src/automation/codex-driver.mjs';
 import { completePostPurchase, resolveAdditionalOptions, interruptedPostPurchaseResult } from '../src/automation/post-purchase.mjs';
 import { createJobResults } from '../src/job-results.mjs';
-import { buildResultsCsv } from '../public/task-export.js';
+import { buildResultsRows } from '../public/task-export.js';
 
 const email = 'fixture@example.invalid';
 const now = 1800000000000;
@@ -158,7 +158,7 @@ test('截图 → CPA → 2FA；手机号终止不拦截 2FA；超时保留完成
   assert.equal(saved.twoFactorStatus, 'failed');
 });
 
-test('CPA 与 Key 分别合并、批次隔离、SSE 剔除，CSV JSON 引号可无损往返', async () => {
+test('CPA 与 Key 分别合并、批次隔离、SSE 剔除，Excel 结果完整保留 JSON', async () => {
   const store = createJobResults();
   const token = store.create('one');
   const otherToken = store.create('two');
@@ -173,10 +173,7 @@ test('CPA 与 Key 分别合并、批次隔离、SSE 剔除，CSV JSON 引号可�
   const saved = store.read('one', token)[0];
   assert.equal(saved.twoFactorKey, 'fixture-key');
   assert.equal(saved.cpaJson, json);
-  const csv = buildResultsCsv([{email, password:'fixture'}], [{...saved, cpaStatus:'completed'}]);
-  const app = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
-  const parser = app.slice(app.indexOf('function parseCsv('), app.indexOf('function csvRows('));
-  const records = vm.runInNewContext(`${parser}; parseCsv(csv)`, {csv});
+  const records = buildResultsRows([{email, password:'fixture'}], [{...saved, cpaStatus:'completed'}]);
   assert.equal(records[1][3], json);
   assert.equal(records[1][4], 'fixture-key');
   assert.equal(records[1][records[0].indexOf('CPA状态')], '已导出');

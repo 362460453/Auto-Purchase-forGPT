@@ -1,5 +1,31 @@
 export const PRO_AMOUNTS = ['100', '200', '500'];
 
+// 14442 实机：Plan type 单选组包含 Personal / Business，实际状态来自 aria-checked。
+export function inspectPersonalPlanType() {
+  if (location.origin !== 'https://chatgpt.com'
+    || !(location.hash === '#pricing' || /^\/plans\/?$/.test(location.pathname))) return null;
+  const visible = node => {
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+  };
+  const groups = [...document.querySelectorAll('[role="radiogroup"][aria-label="Plan type"]')].filter(visible);
+  if (groups.length !== 1) return null;
+  const radios = [...groups[0].querySelectorAll('[role="radio"]')].filter(visible);
+  const label = node => String(node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
+  const personal = radios.filter(node => label(node) === 'Personal');
+  const business = radios.filter(node => label(node) === 'Business');
+  if (radios.length !== 2 || personal.length !== 1 || business.length !== 1) return null;
+  const rect = personal[0].getBoundingClientRect();
+  return {
+    selected: personal[0].getAttribute('aria-checked') === 'true'
+      && business[0].getAttribute('aria-checked') === 'false',
+    enabled: !personal[0].disabled && personal[0].getAttribute('aria-disabled') !== 'true'
+      && groups[0].getAttribute('aria-disabled') !== 'true',
+    point: {x:rect.left + rect.width / 2, y:rect.top + rect.height / 2},
+    viewport: {width:innerWidth, height:innerHeight},
+  };
+}
+
 export function inspectPricingPage() {
   // 14627 实机已切换到 /plans；仍兼容旧 #pricing，且必须等套餐内容加载，不能只凭 URL 继续。
   if (location.origin !== 'https://chatgpt.com') return false;

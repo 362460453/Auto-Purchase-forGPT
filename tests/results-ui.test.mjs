@@ -2,13 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
-import { buildResultsCsv, twoFactorStatusText, cpaStatusText, invoiceStatusText } from '../public/task-export.js';
+import { buildResultsExcel } from '../public/task-excel.js';
+import '../public/vendor/exceljs-4.4.0.min.js';
+import { buildResultsRows, twoFactorStatusText, cpaStatusText, invoiceStatusText } from '../public/task-export.js';
 
 const source = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^import .*;\n/gm, '');
 function uiFixture() {
   const elements = new Map();
   const handlers = new Map();
   let downloaded;
+  let downloadedName;
   const element = selector => {
     if (!elements.has(selector)) elements.set(selector, {value:'', textContent:'', children:[],
       classList:{toggle(){}}, addEventListener(name, callback){handlers.set(`${selector}:${name}`, callback);}, prepend(item){this.children.unshift(item);},
@@ -21,11 +24,11 @@ function uiFixture() {
   const options = [{name:'additionalOptions', value:'2fa', checked:true}];
   const reads = [];
   const context = vm.createContext({
-    buildResultsCsv, twoFactorStatusText, cpaStatusText, invoiceStatusText, console, setTimeout, Blob,
+    buildResultsRows, buildResultsExcel:(...args)=>buildResultsExcel(...args, {ExcelJS:globalThis.ExcelJS}), twoFactorStatusText, cpaStatusText, invoiceStatusText, console, setTimeout, Blob,
     URL:{createObjectURL:blob => {downloaded = blob; return 'blob:fixture';}, revokeObjectURL(){}},
     localStorage:{getItem:() => null, setItem:() => {throw Error('不应写入设置');}},
     document:{querySelector:element, querySelectorAll:selector => selector === 'input[name="additionalOptions"]:checked' ? options : [],
-      addEventListener(){}, createElement:() => ({textContent:'', click(){}})},
+      addEventListener(){}, createElement:() => ({textContent:'', click(){downloadedName=this.download;}})},
     EventSource:class {},
     fetch:async (url, init) => {
       if (url === '/api/logs') return {ok:true, json:async () => []};
@@ -35,10 +38,59 @@ function uiFixture() {
     },
   });
   vm.runInContext(source, context);
-  return {context, elements, reads, handlers, download:() => downloaded};
+  return {context, elements, reads, handlers, download:() => downloaded, downloadName:()=>downloadedName};
 }
 
-test('验证密码由本地设置保存，只传给 2FA，不写入结果 CSV，保留已有配置', async () => {
+test('导出按钮补取私有 Key 后下载真正的 xlsx，并恢复按钮可用状态', async () => {
+  const {context, handlers, download, downloadName, elements} = uiFixture();
+  vm.runInContext("rows=[{email:'fixture@example.invalid',adsPowerSerialNumber:'00001'}];rowStates.push({jobId:'one',twoFactorKeyAvailable:true,twoFactorStatus:'completed'});resultAccesses=[{jobId:'one',resultToken:'fixture'}]",context);
+  await handlers.get('#export-results:click')();
+  assert.match(downloadName(), /^gpt-results-.*\.xlsx$/);
+  const workbook = new globalThis.ExcelJS.Workbook();
+  await workbook.xlsx.load(await download().arrayBuffer());
+  assert.equal(workbook.worksheets[0].getCell('E2').value, 'JBSWY3DPEHPK3PXP');
+  assert.equal(workbook.worksheets[0].getCell('F2').value, '00001');
+  assert.equal(elements.get('#export-results').disabled, false);
+  assert.match(elements.get('#activity').textContent, /1 条任务和 0 张截图/);
+});
+
+test('导出期间重复点击不重复生成，异步结果使用固定账号和截图快照', async () => {
+  const {context, handlers, elements} = uiFixture();
+  vm.runInContext("rows=[{email:'first@example.invalid'}];rowStates.push({screenshotUrl:'/api/screenshots/first.png'})",context);
+  let release, ready, captured, calls=0;
+  const started = new Promise(resolve=>{ready=resolve;});
+  context.buildResultsExcel = (rows, states)=>{
+    calls++;captured={rows,states};ready();
+    return new Promise(resolve=>{release=()=>resolve({blob:new Blob(['fixture']),imageCount:1,missingImages:[]});});
+  };
+  const work=handlers.get('#export-results:click')();
+  await started;
+  await handlers.get('#export-results:click')();
+  vm.runInContext("rowStates[0].screenshotUrl='/api/screenshots/new.png';rows=[{email:'new@example.invalid'}];renderRows()",context);
+  assert.equal(elements.get('#export-results').disabled, true);
+  assert.equal(captured.rows[0].email, 'first@example.invalid');
+  assert.equal(captured.states[0].screenshotUrl, '/api/screenshots/first.png');
+  release();await work;
+  assert.equal(calls,1);
+  assert.equal(elements.get('#export-results').disabled, false);
+});
+
+test('导出错误恢复按钮且不泄露库错误里的凭据，私有结果读取失败不下载空结果', async () => {
+  const {context, handlers, download, elements} = uiFixture();
+  vm.runInContext("rows=[{email:'fixture@example.invalid'}];rowStates.push({})",context);
+  context.buildResultsExcel=async()=>{throw new Error('SECRET-LIBRARY-ERROR');};
+  await handlers.get('#export-results:click')();
+  assert.match(elements.get('#activity').textContent,/Excel 导出失败/);
+  assert.ok(!elements.get('#activity').textContent.includes('SECRET'));
+  assert.equal(elements.get('#export-results').disabled,false);
+  vm.runInContext("rowStates[0]={jobId:'one',twoFactorKeyAvailable:true};resultAccesses=[{jobId:'one',resultToken:'fixture'}]",context);
+  context.fetch=async()=>({ok:false});
+  await handlers.get('#export-results:click')();
+  assert.match(elements.get('#activity').textContent,/私有结果读取失败/);
+  assert.equal(download(),undefined);
+});
+
+test('验证密码由本地设置保存，只传给 2FA，不写入结果 Excel，保留已有配置', async () => {
   const {context, handlers, elements} = uiFixture();
   let saved;
   context.localStorage = {getItem:()=>JSON.stringify({custom:'keep'}), setItem:(_key,value)=>{saved=JSON.parse(value);}};
@@ -52,7 +104,7 @@ test('验证密码由本地设置保存，只传给 2FA，不写入结果 CSV，
   await vm.runInContext("startAdditional(0,'2fa')",context);
   assert.equal(posted.verificationPassword,' fixture-password ');
   assert.equal('password' in posted.row,false);
-  assert.ok(!vm.runInContext('buildResultsCsv(rows,rowStates)',context).includes('fixture-password'));
+  assert.ok(!vm.runInContext('JSON.stringify(buildResultsRows(rows,rowStates))',context).includes('fixture-password'));
   vm.runInContext('jobRunning=false',context);
   await vm.runInContext("startAdditional(0,'cpa')",context);
   assert.equal('verificationPassword' in posted,false);
@@ -96,7 +148,7 @@ test('前端从对应批次私有接口取得 Key，完成事件不清空 Key，
   vm.runInContext('events.onmessage({data:JSON.stringify(payload)})', context);
   context.fetch = async () => { throw Error('服务已关闭'); };
   await vm.runInContext('refreshPrivateResults()', context);
-  const csv = vm.runInContext('buildResultsCsv(rows, rowStates)', context);
+  const csv = vm.runInContext('JSON.stringify(buildResultsRows(rows, rowStates))', context);
   assert.ok(csv.includes('JBSWY3DPEHPK3PXP'));
   assert.ok(csv.includes('已启用，Key 已保存'));
   assert.ok(!elements.get('#events').children.some(item => item.textContent.includes('JBSWY3DPEHPK3PXP')));
@@ -129,7 +181,7 @@ test('前端补取 CPA 保留已有 Key，结果不进入 DOM 日志且可离线
   assert.ok(!elements.get('#task-body').innerHTML.includes('fixture-access'));
   context.fetch = async () => { throw Error('服务已关闭'); };
   await vm.runInContext('refreshPrivateResults()', context);
-  assert.ok(vm.runInContext('buildResultsCsv(rows, rowStates)', context).includes('fixture-access'));
+  assert.ok(vm.runInContext('JSON.stringify(buildResultsRows(rows, rowStates))', context).includes('fixture-access'));
 });
 
 test('独立 CPA 重试不传卡资料、不清空其他结果，失败保留旧秘密，成功替换当前 CPA', async () => {
@@ -291,7 +343,7 @@ test('单项发票下载只传账号及 Profile，按原批次保存 PDF，失�
  context.payload={type:'additional_finished',jobId:'invoice-job',index:0,option:'invoice',invoiceStatus:'failed',invoiceFileNameAvailable:false,invoiceError:'fixture'};
  vm.runInContext('events.onmessage({data:JSON.stringify(payload)})',context);
  assert.equal(vm.runInContext('rowStates[0].invoiceFileName',context),'invoice-private.pdf');
- const csv=vm.runInContext('buildResultsCsv(rows,rowStates)',context);assert.ok(csv.includes('发票状态'));assert.ok(!csv.includes('invoice-private.pdf'));
+ const csv=vm.runInContext('JSON.stringify(buildResultsRows(rows,rowStates))',context);assert.ok(csv.includes('发票状态'));assert.ok(!csv.includes('invoice-private.pdf'));
 });
 
 
@@ -322,8 +374,7 @@ test('只选截图与发票时整批提交所有行，不传支付资料，不�
 
  vm.runInContext('jobRunning=false;renderRows()',context);assert.equal(vm.runInContext('canRetryRow(0)',context),true);
  vm.runInContext("$('#purchase-option').checked=true",context);assert.equal(vm.runInContext('canRetryRow(0)',context),false);assert.equal(vm.runInContext('canRetryRow(1)',context),true);
- const csv=vm.runInContext("buildResultsCsv(rows,rowStates,'Pro / $200 / 月')",context);context.resultCsv=csv;
- const records=JSON.parse(vm.runInContext('JSON.stringify(parseCsv(resultCsv))',context));assert.equal(records[2][2],'');assert.equal(records[1][2],'Pro / $500 / 月');
+ const csv=vm.runInContext("buildResultsRows(rows,rowStates,'Pro / $200 / 月')",context);const records=csv;assert.equal(records[2][2],'');assert.equal(records[1][2],'Pro / $500 / 月');
 });
 
 test('充值可单独运行；无执行项时禁用启动；附加完成后仍保留待核实付款保护',async()=>{

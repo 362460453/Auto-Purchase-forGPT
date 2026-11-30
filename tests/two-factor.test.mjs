@@ -5,7 +5,7 @@ import { generateTotp, normalizeTotpSecret } from '../src/automation/totp.mjs';
 import { configureAuthenticator, inspectAuthenticator } from '../src/automation/two-factor.mjs';
 import { completePostPurchase, interruptedPostPurchaseResult } from '../src/automation/post-purchase.mjs';
 import { createJobResults } from '../src/job-results.mjs';
-import { buildResultsCsv } from '../public/task-export.js';
+import { buildResultsRows } from '../public/task-export.js';
 
 // RFC 6238 的公开测试密钥，不是真实账号资料。
 const fixtureKey = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
@@ -146,10 +146,11 @@ test('Key 不进入 SSE/日志载荷，只凭对应批次令牌读取，不串�
   assert.deepEqual(store.read('b', tokenB), []);
 });
 
-test('CSV 的 2fa 是本次保存的 Key，未确认状态明确；忽略导入文件中的伪造值', () => {
-  const csv = buildResultsCsv([{email:'fixture@example.invalid', password:'fixture', '2fa':'UNTRUSTED'}],
+test('Excel 结果的 2fa 是本次保存的 Key，未确认状态明确；忽略导入文件中的伪造值', () => {
+  const records = buildResultsRows([{email:'fixture@example.invalid', password:'fixture', '2fa':'UNTRUSTED'}],
     [{twoFactorKey:fixtureKey, twoFactorStatus:'failed', twoFactorError:'未确认启用', status:'已完成'}]);
-  assert.ok(csv.includes(`"","${fixtureKey}"`));
+  assert.equal(records[1][4], fixtureKey);
+  const csv = JSON.stringify(records);
   assert.ok(csv.includes('"2FA状态"'));
   assert.ok(csv.includes('未完成：未确认启用'));
   assert.ok(!csv.includes('UNTRUSTED'));

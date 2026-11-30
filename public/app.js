@@ -1,4 +1,5 @@
-import { buildResultsCsv, twoFactorStatusText, cpaStatusText, invoiceStatusText } from './task-export.js';
+import { twoFactorStatusText, cpaStatusText, invoiceStatusText } from './task-export.js';
+import { buildResultsExcel } from './task-excel.js';
 
 const $ = (selector) => document.querySelector(selector);
 const csvColumns = {
@@ -10,6 +11,7 @@ let rows = [];
 const rowStates = [];
 let failedIndexes = [];
 let jobRunning = false;
+let exportRunning = false;
 let stopRequested = false;
 let activeResultAccess = null;
 let resultAccesses = [];
@@ -231,7 +233,8 @@ function renderRows() {
     const passwordCell = rechargeType === 'google-incognito' ? `<td>${escapeHtml(row.password)}</td>` : '';
     return `<tr><td>${escapeHtml(row.adsPowerSerialNumber)}</td><td>${escapeHtml(row.email)}</td>${passwordCell}<td>${escapeHtml(row.cardNumber)}</td><td>${escapeHtml(row.expires_at)}</td><td>${escapeHtml(row.cvv)}</td><td title="${escapeHtml(billingAddressText(row))}">${escapeHtml(billingAddressText(row))}</td><td>${escapeHtml(state.rowStopRequested ? '终止中…' : state.status || '待执行')}</td><td>${escapeHtml(twoFactorStatusText(state))}</td><td>${escapeHtml(cpaStatusText(state))}</td><td>${escapeHtml(invoiceStatusText(state))}${state.invoiceFileName ? `<button type="button" class="secondary" data-save-invoice="${index}">保存发票</button>` : ''}</td><td${reasonAttr}>${escapeHtml(reason)}</td><td class="row-actions"><button type="button" class="row-retry" title="按当前执行选项重试本行" data-retry-index="${index}"${retryDisabled}>重试</button><button type="button" class="row-continue" data-continue-index="${index}" title="从本行往下执行所选任务"${continueDisabled}>从本行继续</button>${stopButton}${additionalButtons}</td><td><button type="button" class="row-copy" data-copy-screenshot="${escapeHtml(state.screenshotUrl || '')}"${copyDisabled}>复制</button></td><td>${screenshot}</td></tr>`;
   }).join('');
-  $('#export-results').disabled = rows.length === 0;
+  $('#export-results').disabled = rows.length === 0 || exportRunning;
+  $('#export-results').textContent = exportRunning ? '正在导出…' : '导出 Excel';
   for (const control of document.querySelectorAll('#purchase-option, #csv-file, #recharge-type, #billing-state, #concurrency, input[name=planAmount], input[name=multiplier], input[name=additionalOptions]')) control.disabled = jobRunning || (control.id==='purchase-option'&&rechargeType!=='ads') || (['planAmount','multiplier'].includes(control.name)&&!purchaseSelected()) || (control.name === 'additionalOptions' && ['invoice', 'cpa', '2fa'].includes(control.value) && rechargeType !== 'ads');
   $('#task-count').textContent = `${rows.length} 条`;
   $('#task-table-wrap').classList.toggle('scrollable', rows.length > 10);
@@ -532,16 +535,33 @@ function selectedSubscriptionType() {
   return `${$('#product').value} / ${plan.planAmount ? `$${plan.planAmount} / 月` : plan.multiplier}`;
 }
 $('#export-results').addEventListener('click', async () => {
-  if (!rows.length) return;
-  try { await refreshPrivateResults(); }
-  catch (error) { $('#activity').textContent = error.message; return; }
-  const blob = new Blob([buildResultsCsv(rows, rowStates, purchaseSelected()?selectedSubscriptionType():'')], {type:'text/csv;charset=utf-8'});
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(blob);
-  link.download = `gpt-results-${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-  $('#activity').textContent = `已导出 ${rows.length} 条任务，CPA / 2FA 列包含已取得的结果，请同时查看各项状态`;
+  if (!rows.length || exportRunning) return;
+  exportRunning = true;
+  renderRows();
+  const sourceRows = rows;
+  try {
+    try { await refreshPrivateResults(); }
+    catch (error) { $('#activity').textContent = error.message; return; }
+    if (sourceRows !== rows) { $('#activity').textContent = '任务列表已更换，请重新导出'; return; }
+    // 补取私有结果后固定快照，后续 SSE、重试或重新导入不能使图片与账号跨行错配。
+    const exportRows = rows.map(row => ({...row}));
+    const exportStates = exportRows.map((_, index) => ({...rowStates[index]}));
+    $('#activity').textContent = '正在生成 Excel 并嵌入截图…';
+    const {blob, imageCount, missingImages} = await buildResultsExcel(exportRows, exportStates, purchaseSelected()?selectedSubscriptionType():'');
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = `gpt-results-${new Date().toISOString().replace(/[:.]/g, '-')}.xlsx`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    $('#activity').textContent = `已导出 ${exportRows.length} 条任务和 ${imageCount} 张截图（Excel）` +
+      (missingImages.length ? `；第 ${missingImages.join('、')} 条截图不可用，已在文件中标明` : '；CPA / 2FA 已保存，请同时查看各项状态');
+  } catch (error) {
+    // 不显示库异常中的单元格原文，防止 CPA、Key 或密码进入页面错误消息。
+    $('#activity').textContent = error.exportMessage || 'Excel 导出失败，当前页面结果仍保留，请重试';
+  } finally {
+    exportRunning = false;
+    renderRows();
+  }
 });
 async function saveInvoice(index) {
   const state=rowStates[index];

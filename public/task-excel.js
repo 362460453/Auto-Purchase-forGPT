@@ -1,0 +1,94 @@
+import { buildResultsRows } from './task-export.js';
+// 随控制台加载本地组件，服务关闭后已在页面内存中的 CPA/Key 仍能导出，不依赖 CDN。
+import './vendor/exceljs-4.4.0.min.js';
+
+export const EXCEL_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+function exportError(message) {
+  return Object.assign(new Error(message), {exportMessage:message});
+}
+
+export async function loadExportScreenshot(url) {
+  // 只读取当前服务生成的 PNG，不跟随外部重定向，也不使用远程图片链接代替内嵌图片。
+  if (!/^\/api\/screenshots\/[a-zA-Z0-9._-]+\.png$/.test(url)) throw new Error('截图路径无效');
+  // 图片读取是本地文件操作，15 秒无响应则标明图片缺失，避免整份结果无法导出。
+  const response = await fetch(url, {cache:'no-store', redirect:'error', signal:AbortSignal.timeout(15000)});
+  if (!response.ok) throw new Error('截图不可用');
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const signature = [137,80,78,71,13,10,26,10];
+  if (bytes.length < 45 || bytes.length > 15 * 1024 * 1024
+    || !signature.every((byte, index) => bytes[index] === byte)
+    || String.fromCharCode(...bytes.slice(12,16)) !== 'IHDR'
+    || String.fromCharCode(...bytes.slice(-8,-4)) !== 'IEND') throw new Error('截图不是完整 PNG');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(16), height = view.getUint32(20);
+  if (!width || !height || width > 20000 || height > 20000) throw new Error('截图尺寸无效');
+  return {bytes, width, height};
+}
+
+export async function buildResultsWorkbook(rows, states, pendingSubscriptionType = '', {
+  ExcelJS, loadScreenshot = loadExportScreenshot,
+} = {}) {
+  const records = buildResultsRows(rows, states, pendingSubscriptionType);
+  records[0].push('Billing 截图');
+  records.slice(1).forEach(record => record.push(''));
+  // Excel 单元格最多 32767 字符；绝不静默截断 CPA 或 Key，错误只含行号和列名。
+  for (let row = 1; row < records.length; row++) {
+    for (let column = 0; column < records[row].length; column++) {
+      if (records[row][column].length > 32767) throw exportError(`第 ${row} 条的“${records[0][column]}”超过 Excel 单元格长度限制，未导出，请先单独保存该结果`);
+    }
+  }
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('任务结果', {views:[{state:'frozen', xSplit:1, ySplit:1}]});
+  const widths = [34,22,23,36,30,18,16,44,26,28,32,32,28,34];
+  sheet.columns = widths.map(width => ({width}));
+  sheet.addRows(records);
+  sheet.autoFilter = {from:{row:1,column:1}, to:{row:records.length,column:14}};
+  sheet.eachRow((row, index) => {
+    row.height = index === 1 ? 30 : 32;
+    row.eachCell({includeEmpty:true}, cell => {
+      cell.numFmt = '@';
+      cell.font = {name:'Calibri', size:11, ...(index === 1 ? {bold:true,color:{argb:'FFFFFFFF'}} : {})};
+      cell.alignment = {vertical:'top', wrapText:true};
+      cell.fill = {type:'pattern',pattern:'solid',fgColor:{argb:index === 1 ? 'FF243B53' : index % 2 ? 'FFF3F6F9' : 'FFFFFFFF'}};
+    });
+  });
+  let imageCount = 0;
+  const missingImages = [];
+  // 按原任务行序号绑定图片；单张图片失效不丢弃其他账号结果，也不修改页面里的任务状态。
+  for (let index = 0; index < rows.length; index++) {
+    const state = states[index] || {};
+    const row = sheet.getRow(index + 2);
+    if (!state.screenshotUrl) {
+      row.getCell(14).value = state.screenshotError ? '截图失败' : state.additionalOptions?.includes('screenshot') ? '尚未取得截图' : '无截图';
+      continue;
+    }
+    try {
+      const {bytes, width, height} = await loadScreenshot(state.screenshotUrl);
+      // 表内只展示紧凑缩略图，仍嵌入原始 PNG，用户在 Excel 放大图片时保留清晰度。
+      const scale = Math.min(1, 220 / width, 120 / height);
+      const displayWidth = width * scale, displayHeight = height * scale;
+      row.height = Math.max(32, (displayHeight + 8) * 0.75);
+      const imageId = workbook.addImage({buffer:bytes,extension:'png'});
+      sheet.addImage(imageId, {tl:{col:13.01,row:index + 1.02},ext:{width:displayWidth,height:displayHeight},editAs:'oneCell'});
+      imageCount++;
+    } catch {
+      missingImages.push(index + 1);
+      row.getCell(9).value = '已截图；导出时图片不可用';
+      row.getCell(14).value = '图片读取失败或已清理，请重新截图后导出';
+    }
+  }
+  return {workbook, imageCount, missingImages};
+}
+
+export async function buildResultsExcel(rows, states, pendingSubscriptionType = '', options = {}) {
+  const ExcelJS = options.ExcelJS || globalThis.ExcelJS;
+  if (!ExcelJS?.Workbook) throw exportError('Excel 导出组件未就绪，请检查本地服务');
+  const {workbook, imageCount, missingImages} = await buildResultsWorkbook(rows, states, pendingSubscriptionType, {...options,ExcelJS});
+  try {
+    const buffer = await workbook.xlsx.writeBuffer();
+    return {blob:new Blob([buffer], {type:EXCEL_MIME}), imageCount, missingImages};
+  } catch {
+    throw exportError('Excel 文件生成失败，当前页面结果仍保留，请重试');
+  }
+}

@@ -18,7 +18,7 @@ export function twoFactorStatusText(state = {}) {
   return state.additionalOptions?.includes('2fa') ? '待处理' : '未勾选';
 }
 
-export function buildResultsCsv(rows, states, pendingSubscriptionType = '') {
+export function buildResultsRows(rows, states, pendingSubscriptionType = '') {
   const header = ['邮箱', '密码', '订阅类型', 'cpa', '2fa', 'AdsPower编号', '任务状态', '失败原因', '截图状态', '结束时间', '2FA状态', 'CPA状态', '发票状态'];
   const records = rows.map((row, index) => {
     const state = states[index] || {};
@@ -30,7 +30,6 @@ export function buildResultsCsv(rows, states, pendingSubscriptionType = '') {
     return [row.email, row.password, state.subscriptionType || (state.executionMode==='additional'?'':pendingSubscriptionType), state.cpaJson || '', state.twoFactorKey || '',
       row.adsPowerSerialNumber, state.status || '待执行', state.reason || '', screenshotStatus, state.completedAt || '', twoFactorStatusText(state), cpaStatusText(state), invoiceStatusText(state)];
   });
-  // UTF-8 BOM 便于 Excel/WPS 识别中文；RFC 4180 转义保留密码中的逗号、引号和换行。
-  const cell = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
-  return '\uFEFF' + [header, ...records].map((record) => record.map(cell).join(',')).join('\r\n') + '\r\n';
+  // Excel 所有业务字段按文本保存，保留编号前导零、JSON 和换行，不把用户内容当公式。
+  return [header, ...records].map(record => record.map(value => String(value ?? '')));
 }

@@ -6,7 +6,7 @@ import { startGoogleIncognitoBrowser, stopGoogleIncognitoBrowser } from './googl
 import { inspectLatestInvoice, inspectInvoiceDownload, downloadInvoicePdf } from './invoice.mjs';
 import { inspectBillingProof, setBillingBrowserZoom, readBillingBrowserZoom } from './billing-proof.mjs';
 import { screenshotDirectory } from '../temp-screenshots.mjs';
-import { resolveProSelection, inspectPricingPage, inspectProPricingCard, inspectProCheckoutOptions, inspectProCheckout, inspectCheckoutSubmitButton } from './pro-plans.mjs';
+import { resolveProSelection, inspectPersonalPlanType, inspectPricingPage, inspectProPricingCard, inspectProCheckoutOptions, inspectProCheckout, inspectCheckoutSubmitButton } from './pro-plans.mjs';
 import { resolveAdditionalOptions, completePostPurchase, initialPostPurchaseResult, interruptedPostPurchaseResult } from './post-purchase.mjs';
 import { inspectAuthenticator, configureAuthenticator } from './two-factor.mjs';
 import { exportCodexCredential } from './codex-oauth.mjs';
@@ -376,6 +376,40 @@ async function readPricingModalState(client) {
   return evaluate(client, `(${inspectPricingPage.toString()})()`);
 }
 
+async function ensurePersonalPlanType(client) {
+  const readState = () => evaluate(client, `(${inspectPersonalPlanType.toString()})()`);
+  // 分类未确认时不能进入套餐选择；加载与切换共用整行截止时间，不能提前判失败或默认当作 Personal。
+  const deadline = waitDeadline(PRO_CARD_WAIT_MILLISECONDS);
+  const inside = state => state?.point && state.point.x >= 0 && state.point.x <= state.viewport.width
+    && state.point.y >= 0 && state.point.y <= state.viewport.height;
+  let clicks = 0, lastClickAt = 0;
+  while (Date.now() < deadline) {
+    assertTaskActive();
+    const state = await readState();
+    if (state?.selected || (state?.enabled && inside(state) && clicks < 2
+      && (clicks === 0 || Date.now() - lastClickAt >= 8000))) {
+      await sleep(400);
+      assertTaskActive();
+      const stable = await readState();
+      if (state.selected && stable?.selected) return;
+      if (!stable?.selected && stable?.enabled && inside(stable) && clicks < 2
+        && (clicks === 0 || Date.now() - lastClickAt >= 8000)
+        && Math.abs(state.point.x - stable.point.x) < 2 && Math.abs(state.point.y - stable.point.y) < 2) {
+        await mouseClick(client, stable.point);
+        clicks++;
+        lastClickAt = Date.now();
+      }
+    } else if (state?.enabled && !inside(state)) {
+      await client.command('Input.dispatchMouseEvent', {type:'mouseWheel', x:state.viewport.width / 2,
+        y:state.viewport.height / 2, deltaX:0, deltaY:state.point.y < 0 ? -400 : 400});
+    }
+    // 8 秒仅允许对未生效的 Personal 补点一次，补点后仍等待原截止时间，不重跑任务。
+    await sleep(DOM_POLL_MILLISECONDS);
+  }
+  assertTaskActive();
+  throw new Error('尚未确认套餐分类 Personal 已选中，停止选择套餐');
+}
+
 async function readHomeUpgradeEntry(client) {
   return evaluate(client, `(() => {
     const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
@@ -678,10 +712,16 @@ async function focusAndType(client, selector, value, options = {}) {
   const initial = await evaluate(client, `(() => {
     const element = document.querySelector(${JSON.stringify(selector)});
     if (!element) return null;
+    // 地址可能在上一次读取后被自动填充；聚焦和清空前再检查，保留页面已有内容。
+    if (${Boolean(options.skipIfFilled)} && String(element.value || '').trim()) return {skipped:true};
     element.scrollIntoView?.({block:'center', inline:'center'});
     element.focus();
     return {active: document.activeElement === element, length: String(element.value || '').length};
   })()`);
+  if (initial?.skipped) {
+    options.onSkip?.(`${options.label || '地址字段'} 已有内容，跳过输入`);
+    return 'skipped';
+  }
   if (!initial?.active) throw new Error(`输入框不存在或不能聚焦：${options.label || selector}`);
 
   // 所有输入都逐字符发送 keyDown/char/keyUp，随后 Tab 失焦，让页面自己的校验逻辑生效。
@@ -693,13 +733,24 @@ async function focusAndType(client, selector, value, options = {}) {
   // 银行卡三个字段会联动校验。填写过程中出现 incomplete 属于临时状态，必须等整组输入完成后再判断。
   if (options.validateAfterInput === false) return;
 
-  const state = await evaluate(client, `(() => {
+  const readState = () => evaluate(client, `(() => {
     const element = document.querySelector(${JSON.stringify(selector)});
     if (!element) return null;
     return {value: element.value || '', invalid: element.getAttribute('aria-invalid') === 'true'};
   })()`);
   const normalize = options.normalize || ((item) => String(item || '').trim());
-  if (!state || normalize(state.value) !== normalize(value) || state.invalid) {
+  const accepted = state => state && normalize(state.value) === normalize(value) && !state.invalid;
+  if (options.waitForValidation) {
+    // Stripe 失焦后可能重绘或延迟校验；地址连续两次匹配才继续，共用整行剩余时间。
+    // 不重填、不把任意非空值当成功；持续缺失、内容不符或无效时在总截止时间结束，禁止进入支付。
+    let consecutive = 0;
+    await waitForValue(async () => ({accepted:Boolean(accepted(await readState()))}), state => {
+      consecutive = state.accepted ? consecutive + 1 : 0;
+      return consecutive >= 2;
+    }, STRIPE_WAIT_MILLISECONDS, `${options.label || selector} 尚未稳定接受键盘输入`);
+    return;
+  }
+  if (!accepted(await readState())) {
     throw new Error(`${options.label || selector} 的键盘输入未被页面接受`);
   }
 }
@@ -1070,9 +1121,11 @@ async function readStripeFieldFilled(client, selector) {
     if (!element) return {found:false, filled:false};
     const value = String(element.value || '').trim();
     const text = String(element.selectedOptions?.[0]?.textContent || '').trim();
-    const placeholder = /^(select|choose|state|province)?$/i.test(value)
-      || /^(select|choose|state|province)?$/i.test(text);
-    return {found:true, filled: Boolean(value || text) && !placeholder};
+    // 普通输入框没有 selectedOptions，不能用空的选项文字把已有地址误判成未填写。
+    const placeholder = element.tagName === 'SELECT' && (!value
+      || /^(select|choose|state|province)$/i.test(value)
+      || /^(select|choose|state|province)$/i.test(text));
+    return {found:true, filled: Boolean(value) && !placeholder};
   })()`);
 }
 
@@ -1083,8 +1136,9 @@ async function fillStripeAddressFieldIfEmpty(client, selector, value, options = 
     options.onSkip?.(`${options.label || '地址字段'} 已有内容，跳过输入`);
     return 'skipped';
   }
-  await focusAndType(client, selector, value, options);
-  return 'typed';
+  return await focusAndType(client, selector, value, {
+    ...options, skipIfFilled:true, waitForValidation:true,
+  }) || 'typed';
 }
 
 async function chooseStripeSelectIfEmpty(client, selector, searchText, acceptedValues, label, onSkip = () => {}) {
@@ -2023,6 +2077,12 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
       `${entry.text} 已点击，但未确认套餐页（/plans 或 #pricing）及套餐内容加载完成`,
     );
     onStep(`${entry.text} 已点击，套餐弹窗已加载`);
+
+    if (selection.amount) {
+      onStep('确认套餐分类 Personal；若为 Business 则切换');
+      await ensurePersonalPlanType(page);
+      onStep('已确认 Personal 个人套餐');
+    }
 
     const cardWaitMilliseconds = selection.amount ? PRO_CARD_WAIT_MILLISECONDS : 5000;
     // 新版可能直接显示三档 Pro 或进入配置页的 Pro 卡片；已识别入口就跳过 See all plans。
