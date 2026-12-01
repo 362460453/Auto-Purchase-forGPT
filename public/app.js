@@ -3,7 +3,7 @@ import { buildResultsExcel } from './task-excel.js';
 
 const $ = (selector) => document.querySelector(selector);
 const csvColumns = {
-  ads: ['adsPowerSerialNumber', 'email', 'cardNumber', 'expires_at', 'cvv'],
+  ads: ['adsPowerSerialNumber', 'email', 'cardNumber', 'expires_at', 'cvv', 'mailAccess'],
   'google-incognito': ['email', 'password', 'cardNumber', 'expires_at', 'cvv', 'mailAccess'],
 };
 let rechargeType = 'ads';
@@ -90,7 +90,7 @@ function csvRows(text, type) {
   const requiredColumns = type==='ads' ? ['adsPowerSerialNumber','email'] : (csvColumns[type] || csvColumns.ads);
   const missing = requiredColumns.filter((column) => !header.includes(column));
   if (missing.length) throw new Error(`CSV 缺少字段：${missing.join('、')}`);
-  // AdsPower 始终只导入五个允许字段；只做附加任务可缺少卡字段，旧模板密码及其他列不导入。
+  // F 列 mailAccess 可缺省，只保留在当前行内存；旧模板密码及其他列不导入。
   const importedColumns = type === 'google-incognito' ? header : csvColumns.ads;
   return records.map((values) => Object.fromEntries(importedColumns.map((key) => [key, values[header.indexOf(key)] || ''])));
 }
@@ -309,7 +309,7 @@ $('#download-template').addEventListener('click', (event) => {
   const columns = csvColumns[rechargeType] || csvColumns.ads;
   const header = columns.join(',');
   const example = rechargeType === 'ads'
-    ? '10001,name@example.com,4111111111111111,0931,123'
+    ? '10001,name@example.com,4111111111111111,0931,123,'
     : 'name@example.com,填入邮箱密码,4111111111111111,0931,123,name@example.com----client_id----refresh_token';
   const blob = new Blob([`${header}\n${example}\n`], {type:'text/csv'});
   const link = document.createElement('a');
@@ -621,7 +621,8 @@ async function startAdditional(index, option) {
   renderRows();
   try {
     const response = await fetch('/api/jobs/additional', {method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({option, row:{adsPowerSerialNumber:row.adsPowerSerialNumber, email:row.email, __uiIndex:index},
+      body:JSON.stringify({option, row:{adsPowerSerialNumber:row.adsPowerSerialNumber, email:row.email, __uiIndex:index,
+        ...(option==='2fa'&&row.mailAccess?{mailAccess:row.mailAccess}:{})},
         apiBase:settings.apiBase, apiKey:settings.apiKey,
         ...(option==='2fa'?{verificationPassword:settings.verificationPassword}:{})})});
     const body = await response.json();
@@ -653,7 +654,10 @@ async function startJob(taskRows) {
   if(!taskRows.length)return;
   for(const row of taskRows){const previous=rowStates[row.__uiIndex]||{};rowStates[row.__uiIndex]={...previous,status:'待执行',completedAt:'',executionMode:purchase?'purchase':'additional',additionalOptions,subscriptionType:purchase?subscriptionType:(previous.paymentConfirmed||previous.paymentReviewRequired?previous.subscriptionType:'')};}
   // 只执行附加功能时不传卡资料或 Billing 地址，后台也再次剔除；不把所选充值金额当成已订阅套餐。
-  const input={rows:purchase?taskRows:taskRows.map(row=>({adsPowerSerialNumber:row.adsPowerSerialNumber,email:row.email,__uiIndex:row.__uiIndex})),
+  const purchaseRows = rechargeType==='ads'&&!additionalOptions.includes('2fa')
+    ? taskRows.map(({mailAccess:_ignored,...row})=>row) : taskRows;
+  const input={rows:purchase?purchaseRows:taskRows.map(row=>({adsPowerSerialNumber:row.adsPowerSerialNumber,email:row.email,__uiIndex:row.__uiIndex,
+    ...(additionalOptions.includes('2fa')&&row.mailAccess?{mailAccess:row.mailAccess}:{})})),
     purchase,concurrency:Number($('#concurrency').value),rechargeType,additionalOptions,apiBase:settings.apiBase,apiKey:settings.apiKey,
     ...(rechargeType==='ads'&&additionalOptions.includes('2fa')?{verificationPassword:settings.verificationPassword}:{}),
     ...(purchase?{product:$('#product').value,...selectedPlan()}:{})};

@@ -293,6 +293,37 @@ test('二次验证用已设置的密码，只提交一次；拒绝或异常不�
   }
 });
 
+test('Done 只定位到 Authenticator app added 弹窗内的按钮', () => {
+  const dom = domFixture();
+  const node = (innerText, x) => ({innerText, getAttribute:()=>null,
+    getBoundingClientRect:()=>({left:x,top:10,width:20,height:20})});
+  const heading = node('Authenticator app added', 0);
+  heading.closest = () => ({querySelectorAll:()=>[node('Done', 20)]});
+  dom.document.querySelectorAll = selector => selector.includes('heading') ? [heading] : [node('Done', 800)];
+  assert.equal(inspect('state', dom).stage, 'done_prompt');
+  assert.equal(inspect('done', dom).point.x, 30);
+});
+
+test('确认弹窗关闭且开关开启才完成，Done 尚未关闭时不会重复点击',async()=>{
+  const f=driverFixture();
+  const {read,click}=f.driver;
+  let pending=false,doneClicks=0,readsAfterDone=0;
+  f.driver.read=async action=>{
+    if(pending && doneClicks && ++readsAfterDone>=3)pending=false;
+    return pending?{stage:'done_prompt',point:{x:10,y:10,action},viewport:{width:100,height:100}}:read(action);
+  };
+  f.driver.click=async point=>{
+    if(point.action==='done'){doneClicks++;return;}
+    const before=await read();
+    await click(point);
+    if(point.action==='continue'&&before.stage==='verify')pending=true;
+  };
+  const result=await configureAuthenticator(f.driver,f.onProgress);
+  assert.equal(result.twoFactorStatus,'completed');
+  assert.equal(doneClicks,1);
+  assert.equal(pending,false);
+});
+
 test('启用后跳过可选短信备份，仍须等开关开启；只跳过一次，不添加手机号', async () => {
   const fixture = driverFixture();
   const read=fixture.driver.read, click=fixture.driver.click;
@@ -307,4 +338,22 @@ test('启用后跳过可选短信备份，仍须等开关开启；只跳过一�
   const result=await configureAuthenticator(fixture.driver,fixture.onProgress);
   assert.equal(result.twoFactorStatus,'completed');assert.equal(skipped,1);
   assert.equal(result.twoFactorKey,fixtureKey);
+});
+
+test('mailAccess 优先于密码，邮箱通过后兼容两种设置界面；邮件失败不回退或泄密',async()=>{
+  for(const mode of ['old','inline','failure']){
+    const f=driverFixture();const read=f.driver.read,click=f.driver.click;let auth=false,verified=0,opened=false;
+    f.driver.read=async action=>auth?{stage:'verification_required'}:await(async()=>{const s=await read(action);return opened&&mode==='inline'&&s.stage==='setup'?{...s,inlineSetup:true}:s;})();
+    f.driver.click=async point=>{
+      if(point.action==='toggle'){await click(point);auth=true;opened=true;return;}
+      await click(point);
+      if(mode==='inline'&&point.action==='continue')await click(point);
+    };
+    f.driver.verifyEmail=async()=>{verified++;if(mode==='failure')throw Error('PRIVATE-MAIL-ACCESS');auth=false;if(mode==='inline')await click({action:'continue'});};
+    f.driver.typePassword=async()=>{throw Error('不应该改用密码');};
+    const result=await configureAuthenticator(f.driver,f.onProgress,{mailAccess:'PRIVATE-MAIL-ACCESS',verificationPassword:'fixture'});
+    assert.equal(verified,1);assert.equal(result.twoFactorStatus,mode==='failure'?'failed':'completed');
+    assert.ok(!JSON.stringify([result,f.actions]).includes('PRIVATE-MAIL-ACCESS'));
+    if(mode!=='failure')assert.equal(result.twoFactorKey,fixtureKey);
+  }
 });

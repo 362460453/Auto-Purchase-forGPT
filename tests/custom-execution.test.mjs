@@ -77,4 +77,23 @@ test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加
  assert.equal((await request({row,option:'screenshot',verificationPassword:'fixture-password'},'/api/jobs/additional')).code,202);
  assert.equal(calls.at(-1).input.verificationPassword,'');
  assert.equal((await request({row,option:'2fa',verificationPassword:{}},'/api/jobs/additional')).code,400);
+ const mailRow={...row,mailAccess:'fixture@example.invalid----fixture-token'};
+ for(const mode of ['single','additional','purchase']){
+  const input=mode==='single'?{row:mailRow,option:'2fa'}:{rows:[mailRow],purchase:mode==='purchase',additionalOptions:['2fa']};
+  assert.equal((await request(input,mode==='single'?'/api/jobs/additional':'/api/jobs')).code,202);
+  assert.equal((mode==='single'?calls.at(-1).input.row:calls.at(-1).input.rows[0]).mailAccess,mailRow.mailAccess);
+ }
+ for(const purchase of [true,false]){
+  assert.equal((await request({rows:[mailRow],purchase,additionalOptions:['screenshot']})).code,202);
+  assert.equal(calls.at(-1).input.rows[0].mailAccess,undefined);
+ }
+ assert.equal((await request({row:{...row,mailAccess:{}},option:'2fa'},'/api/jobs/additional')).code,400);
+});
+
+test('并发 2FA 将 mailAccess 固定在本行，不跨行复用，也不进入事件',async()=>{
+ const f=fixture(),seen=[];
+ f.c.runPostPurchaseActions=async(_page,_profile,row)=>{seen.push({...row});return{...initialPostPurchaseResult(['2fa']),twoFactorStatus:'completed'};};
+ await f.c.runAdditionalBatch({...f.common,rows:[7,9].map(index=>({adsPowerSerialNumber:String(index),__uiIndex:index,email:`fixture${index}@example.invalid`,mailAccess:`fixture${index}@example.invalid----PRIVATE-${index}`})),additionalOptions:['2fa'],concurrency:2});
+ assert.equal(seen.length,2);for(const row of seen)assert.equal(row.mailAccess,`${row.email}----PRIVATE-${row.__uiIndex}`);
+ assert.ok(!JSON.stringify(f.events).includes('PRIVATE-'));
 });

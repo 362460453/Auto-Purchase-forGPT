@@ -9,6 +9,7 @@ import { screenshotDirectory } from '../temp-screenshots.mjs';
 import { resolveProSelection, inspectPersonalPlanType, inspectPricingPage, inspectProPricingCard, inspectProCheckoutOptions, inspectProCheckout, inspectCheckoutSubmitButton } from './pro-plans.mjs';
 import { resolveAdditionalOptions, completePostPurchase, initialPostPurchaseResult, interruptedPostPurchaseResult } from './post-purchase.mjs';
 import { inspectAuthenticator, configureAuthenticator } from './two-factor.mjs';
+import { createEmailVerificationDriver, verifyEmailChallenge } from './email-verification.mjs';
 import { exportCodexCredential } from './codex-oauth.mjs';
 import { createCodexDriver, inspectLoginInput } from './codex-driver.mjs';
 import { waitForSubscriptionPayment } from './payment-wait.mjs';
@@ -1605,7 +1606,8 @@ async function ensureHomePageForBillingProof(page, debugPort, onStep = () => {})
   }
   onStep('返回 chatgpt.com 首页');
   const navigation = await page.command('Page.navigate', { url: 'https://chatgpt.com/' });
-  if (navigation?.errorText) throw new Error(`返回 ChatGPT 首页失败：${navigation.errorText}`);
+  // 页面自己的登录跳转可能取消这次导航。继续检查实际页面，避免把跳转中的 ERR_ABORTED 当成断网。
+  if (navigation?.errorText && navigation.errorText !== 'net::ERR_ABORTED') throw new Error('返回 ChatGPT 首页失败，请检查该 Profile 的网络');
   return { page, extra: null };
 }
 
@@ -1765,27 +1767,33 @@ async function captureAccountInvoice(page, {debugPort}, onStep = () => {}) {
 
 async function configureAccountTwoFactor(page, context, onStep, onProgress) {
   let extra;
+  let currentStep = '连接当前账号页面';
+  const report = (message) => { currentStep = message; onStep(message); };
   try {
     if (!context.isActive()) throw new Error('任务已结束');
     // 已在验证器向导或二次验证页时直接继续，避免返回首页丢掉当前 Key 和验证进度。
     const resumable = ['enabled', 'disabled', 'intro', 'setup', 'verification_required', 'password_required'];
     const current = await evaluate(page, `(${inspectAuthenticator.toString()})()`, false).catch(() => ({stage:'unavailable'}));
-    const attached = resumable.includes(current.stage) ? {page, extra:null} : await openAccountSettings(page, context.debugPort, onStep);
+    const attached = resumable.includes(current?.stage) ? {page, extra:null} : await openAccountSettings(page, context.debugPort, report);
     const securityPage = attached.page;
     extra = attached.extra;
     const read = (action = 'state') => evaluate(securityPage,
       `(${inspectAuthenticator.toString()})(${JSON.stringify(action)})`, false, 3000)
       .catch(() => action === 'secret' ? '' : ({stage:'unavailable'}));
-    if (!resumable.includes((await read()).stage)) {
-      onStep('打开 Security and login');
+    if (!resumable.includes((await read())?.stage)) {
+      report('打开 Security and login');
       // 安全页等待验证器开关，与整行任务共享剩余时间；未确认开关时不能修改其他安全设置。
       await clickAndConfirm(securityPage, 'Security and login', {
         region: 'left', timeoutMilliseconds: 10000, stabilityMilliseconds: 600,
-      }, async () => resumable.includes((await read()).stage), 10000,
+      }, async () => resumable.includes((await read())?.stage), 10000,
       'Security and login 未显示 Authenticator app');
     }
     return await configureAuthenticator({
       read, now: Date.now, sleep, onStep, isActive: context.isActive,
+      verifyEmail: requestedAt => verifyEmailChallenge(createEmailVerificationDriver({
+        page:securityPage, debugPort:context.debugPort, isActive:context.isActive, onStep, readAuthenticator:read,
+        connectCdp, getTargets, evaluate, mouseClick, typeWithKeyboard, clearFocusedField, dispatchKey, sleep,
+      }), context.row, requestedAt),
       click: point => mouseClick(securityPage, point),
       scroll: state => securityPage.command('Input.dispatchMouseEvent', {
         type: 'mouseWheel', x: Math.min(state.viewport.width - 20, Math.max(1, state.point.x)),
@@ -1806,10 +1814,10 @@ async function configureAccountTwoFactor(page, context, onStep, onProgress) {
         await dispatchKey(securityPage, 'Tab', 'Tab', 9);
         if (!(await inputState())?.accepted) throw new Error('密码输入未被页面接受');
       },
-    }, onProgress, {verificationPassword:context.verificationPassword});
+    }, onProgress, {verificationPassword:context.verificationPassword, mailAccess:context.row?.mailAccess});
   } catch {
     // 安全页可能包含 Key 或验证码，禁止传播原始页面异常到日志。
-    return { twoFactorStatus: 'failed', twoFactorError: '无法完成 2FA 安全设置，请检查当前账号页面' };
+    return { twoFactorStatus: 'failed', twoFactorError: `${currentStep}未完成，请检查当前 Profile 页面与网络` };
   } finally {
     extra?.close();
   }
@@ -2172,7 +2180,7 @@ async function runPostPurchaseActions(page, profile, row, proofContext, onStep, 
           connectCdp, getTargets, evaluate, mouseClick, clearFocusedField, typeWithKeyboard, dispatchKey, sleep,
         }), row, onProgress),
         downloadInvoice: () => captureAccountInvoice(page, {debugPort:profile.debugPort}, onStep),
-        setupTwoFactor: onProgress => configureAccountTwoFactor(page, { ...proofContext, debugPort: profile.debugPort }, onStep, onProgress),
+        setupTwoFactor: onProgress => configureAccountTwoFactor(page, { ...proofContext, row, debugPort: profile.debugPort }, onStep, onProgress),
         onProgress: proofContext.onPostPurchaseProgress,
       });
 }
@@ -2252,7 +2260,8 @@ export async function runAdditionalBatch({rows, additionalOptions, concurrency=1
   const bounded=Math.max(1,Math.min(10,Math.floor(Number(concurrency)||1)));
   // 每行只启动一次 Profile，所有所选附加功能共用该行 10 分钟；从不进入购买状态机。
   const results=await runWithConcurrency(rows,bounded,async(row,index)=>{
-    const clean={adsPowerSerialNumber:row.adsPowerSerialNumber,email:row.email,__uiIndex:row.__uiIndex??index};
+    const clean={adsPowerSerialNumber:row.adsPowerSerialNumber,email:row.email,__uiIndex:row.__uiIndex??index,
+      ...(options.includes('2fa')&&row.mailAccess?{mailAccess:row.mailAccess}:{})};
     try{return (await runAdditionalJob({...common,row:clean,options,paymentConfirmed:isPaid(clean.adsPowerSerialNumber)}))[0];}
     catch{
       const proof=interruptedPostPurchaseResult(initialPostPurchaseResult(options),'附加任务校验或启动失败');

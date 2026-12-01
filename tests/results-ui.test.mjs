@@ -111,14 +111,14 @@ test('验证密码由本地设置保存，只传给 2FA，不写入结果 Excel�
   assert.ok(!(elements.get('#events')?.children || []).some(item=>item.textContent.includes('fixture-password')));
 });
 
-test('AdsPower 五列模板可直接导入，旧模板按表头忽略密码且不造成银行卡错位', async () => {
+test('AdsPower F 列 mailAccess 可选，旧五列按表头导入且忽略密码', async () => {
   const {context, handlers, download, elements} = uiFixture();
   handlers.get('#download-template:click')({preventDefault(){}});
   const template = await download().text();
   assert.equal(template, await readFile(new URL('../gpt-upgrade-template.csv', import.meta.url), 'utf8'));
   context.csv = template;
   const imported = JSON.parse(vm.runInContext("JSON.stringify(csvRows(csv, 'ads'))", context));
-  assert.deepEqual(Object.keys(imported[0]), ['adsPowerSerialNumber', 'email', 'cardNumber', 'expires_at', 'cvv']);
+  assert.deepEqual(Object.keys(imported[0]), ['adsPowerSerialNumber', 'email', 'cardNumber', 'expires_at', 'cvv', 'mailAccess']);
   assert.equal(imported[0].expires_at, '0931');
   context.csv = '\uFEFFcvv,email,password,cardNumber,adsPowerSerialNumber,expires_at\r\n123,name@example.com,"SECRET,IGNORED",4111111111111111,10001,0931\r\n';
   const legacy = JSON.parse(vm.runInContext("JSON.stringify(csvRows(csv, 'ads'))", context));
@@ -131,6 +131,22 @@ test('AdsPower 五列模板可直接导入，旧模板按表头忽略密码且�
   await vm.runInContext('startJob(rows)', context);
   assert.deepEqual(posted.rows[0], {...imported[0], __uiIndex:0});
   assert.ok(!template.includes('password'));
+});
+
+test('F 列按当前行导入且只随该行 2FA 按钮请求发送，不进入截图请求或结果导出',async()=>{
+  const {context}=uiFixture();
+  context.csv='adsPowerSerialNumber,email,cardNumber,expires_at,cvv,mailAccess\r\n14714,first@example.invalid,,,,first@example.invalid----fixture-a\r\n14715,second@example.invalid,,,,second@example.invalid----fixture-b';
+  vm.runInContext("rows=csvRows(csv,'ads');rowStates.push({},{});renderRows()",context);
+  let posted;
+  context.fetch=async(_url,init)=>{if(init?.body){posted=JSON.parse(init.body);return{ok:true,json:async()=>({jobId:'fixture',resultToken:'fixture'})};}return{ok:true,json:async()=>[]};};
+  await vm.runInContext("startAdditional(1,'2fa')",context);
+  assert.equal(posted.row.mailAccess,'second@example.invalid----fixture-b');
+  assert.equal(posted.row.adsPowerSerialNumber,'14715');
+  assert.ok(!JSON.stringify(posted).includes('fixture-a'));
+  vm.runInContext("jobRunning=false;rowStates[1].additionalRunning=''",context);
+  await vm.runInContext("startAdditional(0,'screenshot')",context);
+  assert.equal(posted.row.mailAccess,undefined);
+  assert.ok(!vm.runInContext('JSON.stringify(buildResultsRows(rows,rowStates))',context).includes('----fixture'));
 });
 
 test('前端从对应批次私有接口取得 Key，完成事件不清空 Key，日志不含 Key，离线仍可导出', async () => {

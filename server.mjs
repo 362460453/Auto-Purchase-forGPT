@@ -153,6 +153,10 @@ async function handleRequest(request, response) {
       const taskRows = additional ? [input.row] : input.rows;
       if (!Array.isArray(taskRows) || !taskRows.length || taskRows.some(row => !row || typeof row !== 'object')) throw new Error('请先导入 CSV');
       if (taskRows.length > 100) throw new Error('单次最多支持 100 条记录');
+      // 可选邮箱读取凭据只在当前行传递；格式错误不能回显字符串中的 OAuth 秘密。
+      if (taskRows.some(row => row.mailAccess !== undefined && (typeof row.mailAccess !== 'string' || row.mailAccess.length > 16384))) {
+        throw new Error('mailAccess 必须是长度不超过 16384 的字符串');
+      }
       // 兼容旧控制台：AdsPower 任务不接收密码，登录失效时改为等待人工处理。
       if (!additional && input.rechargeType !== 'google-incognito') {
         input.rows = taskRows.map(({password: _ignored, ...row}) => row);
@@ -167,12 +171,16 @@ async function handleRequest(request, response) {
         }
         if(purchase)resolveProSelection(input);
         input.additionalOptions = resolveAdditionalOptions(input.additionalOptions, input.rechargeType);
+        if(input.rechargeType!=='google-incognito'&&!input.additionalOptions.includes('2fa')){
+          input.rows=input.rows.map(({mailAccess:_ignored,...row})=>row);
+        }
       }
       if(!purchase){
         const options=additional?[input.option]:input.additionalOptions;
         if(!options.length)throw new Error('请至少选择充值或一个附加功能');
         if(options.includes('cpa')&&taskRows.some(row=>!row.email))throw new Error('CPA 需要当前行邮箱');
-        if(!additional)input.rows=taskRows.map((row,index)=>({adsPowerSerialNumber:row.adsPowerSerialNumber,email:row.email,__uiIndex:row.__uiIndex??index}));
+        if(!additional)input.rows=taskRows.map((row,index)=>({adsPowerSerialNumber:row.adsPowerSerialNumber,email:row.email,__uiIndex:row.__uiIndex??index,
+          ...(options.includes('2fa')&&row.mailAccess?{mailAccess:row.mailAccess}:{})}));
       }
       const serials = !purchase || input.rechargeType !== 'google-incognito'
         ? taskRows.map(row => String(row.adsPowerSerialNumber || '').trim()) : [];
@@ -198,7 +206,8 @@ async function handleRequest(request, response) {
       // 独立入口只传账号与 Profile，根本不进入购买服务，也不传银行卡或账单地址。
       const work = additional
         ? runAdditionalJob({...common, option:input.option, row:{adsPowerSerialNumber:input.row.adsPowerSerialNumber,
-          email:input.row.email, __uiIndex:input.row.__uiIndex}, paymentConfirmed:paidProfiles.has(input.row.adsPowerSerialNumber)})
+          email:input.row.email, __uiIndex:input.row.__uiIndex,
+          ...(input.option==='2fa'&&input.row.mailAccess?{mailAccess:input.row.mailAccess}:{})}, paymentConfirmed:paidProfiles.has(input.row.adsPowerSerialNumber)})
         : purchase ? runUpgradeJob({...input, ...common, shouldStop:() => job.stopped})
         : runAdditionalBatch({...common, rows:input.rows, additionalOptions:input.additionalOptions, concurrency:input.concurrency, shouldStop:()=>job.stopped, isPaid:serial=>paidProfiles.has(serial)});
       work.then(results => publish({type:'job_finished',jobId,results}))

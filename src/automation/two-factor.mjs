@@ -1,4 +1,5 @@
 import { generateTotp, normalizeTotpSecret } from './totp.mjs';
+import { EmailVerificationError } from './email-verification.mjs';
 
 // 在 ChatGPT 页面读取语义控件；普通状态不带文本、URL、密钥或验证码，避免超时错误泄露凭据。
 export function inspectAuthenticator(action = 'state') {
@@ -34,10 +35,14 @@ export function inspectAuthenticator(action = 'state') {
       viewport: {width:innerWidth, height:innerHeight},
       invalid: Boolean(input?.getAttribute('aria-invalid') === 'true') || controls(document, '[role="alert"]').some(node => /incorrect|invalid|wrong password/i.test(label(node))) };
   }
-  const backupPrompt = controls(document, 'h1,h2').some(node => label(node) === 'Authenticator app added');
-  if (backupPrompt) {
-    return action === 'secret' ? '' : {stage:'backup_prompt',
-      point:point(action === 'skip-backup' ? exact(document, 'Not now') : null),
+  const addedHeading = controls(document, 'h1,h2,h3,[role="heading"]').find(node => label(node) === 'Authenticator app added');
+  if (addedHeading) {
+    if (action === 'secret') return '';
+    const root = addedHeading.closest('[role="dialog"],[aria-modal="true"],dialog') || document;
+    const done = exact(root, 'Done');
+    const skipBackup = exact(root, 'Not now');
+    return {stage:done ? 'done_prompt' : skipBackup ? 'backup_prompt' : 'added_pending',
+      point:point(action === 'done' ? done : action === 'skip-backup' ? skipBackup : null),
       viewport:{width:innerWidth, height:innerHeight}};
   }
   const dialogs = controls(document, '[role="dialog"],dialog')
@@ -102,13 +107,15 @@ export function inspectAuthenticator(action = 'state') {
     invalid: errors.some(node => node.getAttribute('aria-invalid') === 'true' || /invalid|incorrect|expired/i.test(label(node))) };
 }
 
-export async function configureAuthenticator(driver, onProgress = () => {}, {verificationPassword = ''} = {}) {
+export async function configureAuthenticator(driver, onProgress = () => {}, {verificationPassword = '', mailAccess = ''} = {}) {
   class SetupError extends Error {}
   let secret = '';
   let stage = '打开 Authenticator app';
   let verificationPending = false;
   let verificationSeen = false;
   let passwordAttempted = false;
+  let emailAttempted = false;
+  let verificationRequestedAt;
   const verificationStages = ['verification_required', 'password_required'];
   const codePage = value => value.stage === 'verify' || (value.stage === 'setup' && value.inlineSetup);
   const assertActive = () => { if (!driver.isActive()) throw new Error('任务已结束'); };
@@ -119,7 +126,20 @@ export async function configureAuthenticator(driver, onProgress = () => {}, {ver
       const value = await read();
       if (verificationStages.includes(value?.stage)) {
         verificationSeen = true;
-        if (verificationPassword && !passwordAttempted) {
+        if (value.stage === 'verification_required' && mailAccess && !emailAttempted) {
+          // 邮箱优先且仅处理本次验证请求；标记在调用前，避免轮询或递归时重复读取/提交。
+          emailAttempted = true;
+          verificationPending = true;
+          driver.onStep('2FA：读取本次 OpenAI 邮箱验证码并验证');
+          try { await driver.verifyEmail(verificationRequestedAt); }
+          catch(error) { throw new SetupError(error instanceof EmailVerificationError?error.message:'邮箱自动验证未完成，请检查本行 mailAccess、收信时间及当前验证页面'); }
+          assertActive();
+          continue;
+        }
+        if (emailAttempted && value.stage === 'verification_required' && value.invalid) {
+          throw new SetupError('邮箱验证码被拒绝，未重复提交');
+        }
+        if (verificationPassword && !passwordAttempted && !emailAttempted) {
           // 每次任务只提交一次现有密码；错误不反复尝试，验证码和风控仍由用户处理。
           passwordAttempted = true;
           verificationPending = true;
@@ -160,6 +180,9 @@ export async function configureAuthenticator(driver, onProgress = () => {}, {ver
       const after = await driver.read(action);
       if (!after.point || Math.abs(after.point.x - x) > 2 || Math.abs(after.point.y - y) > 2) return false;
       assertActive();
+      if (action === 'toggle' || (action === 'continue' && after.stage === 'intro')) {
+        verificationRequestedAt = driver.now();
+      }
       await driver.click(after.point);
       return true;
     }, Boolean, '控件未出现或位置不稳定');
@@ -207,12 +230,17 @@ export async function configureAuthenticator(driver, onProgress = () => {}, {ver
     if (!codePage(state) || state.inputLength !== 6) throw new SetupError('验证码输入未完成');
     step('提交验证并确认 Authenticator app 已开启');
     await click('continue');
+    let doneClicked = false;
     let backupSkipped = false;
     await wait(async () => {
       const value = await driver.read();
       if (value.invalid) throw new SetupError('验证码被拒绝，请核对本机时间和账号设置');
       // 新版启用后推荐短信备份；只跳过可选推荐，不添加手机号，回安全页核对开关才算成功。
-      if (value.stage === 'backup_prompt' && !backupSkipped) {
+      if (value.stage === 'done_prompt' && !doneClicked) {
+        step('点击 Done，等待返回安全设置');
+        await click('done');
+        doneClicked = true;
+      } else if (value.stage === 'backup_prompt' && !backupSkipped) {
         await click('skip-backup');
         backupSkipped = true;
       }
