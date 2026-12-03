@@ -1,4 +1,5 @@
 import http from 'node:http';
+import {createTaskHistory} from './src/task-history.mjs';
 import {appendFile, mkdir, readFile, readdir} from 'node:fs/promises';
 import {extname, isAbsolute, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -54,6 +55,11 @@ function persistedEvent(payload) {
     event.serialNumber = payload.serialNumber; event.subscriptionType = payload.subscriptionType;
     if (payload.paymentReviewRequired) event.paymentReviewRequired = true;
   }
+  if (payload.type === 'job_started') {
+    event.historyRows = payload.historyRows;
+    event.historyTitle = payload.historyTitle;
+  }
+  if (payload.type === 'additional_finished') event.additionalStatus = payload.additionalStatus;
   if (Array.isArray(payload.plans)) event.plans = payload.plans.map((plan) => ({title: plan.title}));
   return event;
 }
@@ -83,11 +89,15 @@ async function recentEventLogs(limit = 1000) {
 const jobs = new Map();
 const privateResults = createJobResults();
 // 从全部本地成功事件恢复付款记录，热更新或重新导入后仍禁止重复充值。
-const paidProfiles = createPaidProfiles(await recentEventLogs(0));
+const savedEvents = await recentEventLogs(0);
+const paidProfiles = createPaidProfiles(savedEvents);
+const history = createTaskHistory(savedEvents);
+savedEvents.length = 0;
 const busyProfiles = new Set();
 
 const publish = (payload) => {
   const event = privateResults.capture({timestamp:new Date().toISOString(), ...payload});
+  history.capture(persistedEvent(event));
   paidProfiles.capture(event);
   for (const client of [...clients]) {
     try { client.write(`data: ${JSON.stringify(event)}\n\n`); }
@@ -129,6 +139,13 @@ async function handleRequest(request, response) {
     response.writeHead(200, {'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache',Connection:'keep-alive'});
     clients.add(response);
     request.on('close', () => clients.delete(response));
+    return;
+  }
+  const historyPath = /^\/api\/history(?:\/([a-zA-Z0-9-]+))?$/.exec(request.url);
+  if (request.method === 'GET' && historyPath) {
+    response.setHeader('Cache-Control', 'no-store');
+    const result = historyPath[1] ? history.get(historyPath[1], jobs) : history.list(jobs);
+    send(response, result ? 200 : 404, result || {error:'批次不存在'});
     return;
   }
   if (request.method === 'GET' && request.url === '/api/logs') {
@@ -202,7 +219,11 @@ async function handleRequest(request, response) {
           job.rowControls.set(index, stop);
           return () => { if (job.rowControls.get(index) === stop) job.rowControls.delete(index); };
         }};
-      publish({type:'job_started',jobId,purchase,message:additional ? '独立附加任务已启动' : `${purchase?'充值任务':'附加任务'}已启动：${taskRows.length} 条，并发 ${input.concurrency || 1}`});
+      const optionNames = {screenshot:'截图',invoice:'发票',cpa:'CPA','2fa':'2FA'};
+      const historyTitle = [...(purchase ? ['充值'] : []), ...(additional ? [input.option] : input.additionalOptions).map(key => optionNames[key])].join('、');
+      // 批次清单只记录原行号和 Profile，便于还原尚未开始的账号。
+      const historyRows = taskRows.map((row,index) => ({index:row.__uiIndex ?? index,serial:serials[index] || ''}));
+      publish({type:'job_started',jobId,purchase,historyTitle,historyRows,message:additional ? '独立附加任务已启动' : `${purchase?'充值任务':'附加任务'}已启动：${taskRows.length} 条，并发 ${input.concurrency || 1}`});
       // 独立入口只传账号与 Profile，根本不进入购买服务，也不传银行卡或账单地址。
       const work = additional
         ? runAdditionalJob({...common, option:input.option, row:{adsPowerSerialNumber:input.row.adsPowerSerialNumber,

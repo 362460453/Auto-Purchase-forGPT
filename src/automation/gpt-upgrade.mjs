@@ -1284,6 +1284,36 @@ async function readSubscribeButtonState(page) {
   return evaluate(page, `(${inspectCheckoutSubmitButton.toString()})()`);
 }
 
+async function watchCheckoutUpdates(page) {
+  // 地址变更可能触发慢请求，按钮仍可见。只计数结账页的应用请求，不读取或保存报文。
+  const pending = new Set();
+  let revision = 0;
+  const removeRequest = page.on('Network.requestWillBeSent', ({requestId, type, request}) => {
+    if (!['XHR', 'Fetch'].includes(type) || !/^https:\/\/(?:chatgpt\.com|api\.stripe\.com)\//i.test(request.url)) return;
+    pending.add(requestId);
+    revision++;
+  });
+  const finished = ({requestId}) => { pending.delete(requestId); };
+  const removeFinish = page.on('Network.loadingFinished', finished);
+  const removeFailure = page.on('Network.loadingFailed', finished);
+  await page.command('Network.enable', {maxPostDataSize:0});
+  return {
+    idleRevision: () => pending.size ? null : revision,
+    close() { removeRequest(); removeFinish(); removeFailure(); },
+  };
+}
+
+// 同一次页面读取内核对按钮、规格和应付，避免重算中从不同渲染帧拼出可付款状态。
+async function readProCheckoutState(page, amount, requireOptions, includeButton = false) {
+  return evaluate(page, `(() => {
+    const amount = ${JSON.stringify(amount)};
+    const checkout = (${inspectProCheckout.toString()})(amount);
+    const options = (${inspectProCheckoutOptions.toString()})(amount);
+    return {...checkout, tierConfirmed: checkout.monthlyMatches && (options ? options.selected : ${!requireOptions}),
+      ${includeButton ? `...(${inspectCheckoutSubmitButton.toString()})()` : ''}};
+  })()`);
+}
+
 async function readSubscribeOutcome(page) {
   return evaluate(page, `(() => {
     const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
@@ -1348,14 +1378,20 @@ function describeSubscribeProgress(state, prefix) {
 }
 
 async function clickSubscribeAndAwaitResult(page, debugPort, onStep = () => {}, proofContext = {}) {
-  if (proofContext.rechargeType === 'ads') {
+  if (proofContext.rechargeType !== 'google-incognito') {
+    if (!proofContext.planAmount || !proofContext.checkoutUpdates) throw new Error('缺少本行最终应付金额的校验条件，未提交付款');
+    const readButton = async () => {
+      const revision = proofContext.checkoutUpdates.idleRevision();
+      const state = await readProCheckoutState(page, proofContext.planAmount, proofContext.requireCheckoutOptions, true);
+      return {...state, quoteRevision:revision === proofContext.checkoutUpdates.idleRevision() ? revision : null};
+    };
     return waitForSubscriptionPayment({
-      readButton: () => readSubscribeButtonState(page),
+      readButton,
       readOutcome: submitted => submitted ? readSubscribeProgress(page, debugPort) : readSubscribeOutcome(page),
       submit: async button => {
         // 稳定后重新读取唯一按钮及坐标；按钮重新禁用或离开视口时继续等，绝不强点。
         await sleep(600);
-        const current = await readSubscribeButtonState(page);
+        const current = await readButton();
         const point = current?.point;
         if (!current?.enabled || current.label !== button.label || !point) return false;
         if (point.y < 0 || point.y > current.viewport.height) {
@@ -1365,6 +1401,13 @@ async function clickSubscribeAndAwaitResult(page, debugPort, onStep = () => {}, 
         }
         if (point.x < 0 || point.x > current.viewport.width) return false;
         if (!button.point || Math.abs(point.x - button.point.x) > 4 || Math.abs(point.y - button.point.y) > 4) return false;
+        // 地址失焦后可能异步重算税费。只采用按钮可用且两次读取一致的报价。
+        if (button.quoteRevision === null || current.quoteRevision !== button.quoteRevision
+          || !current.checkout || !current.pro || !button.tierConfirmed || !current.tierConfirmed
+          || current.dueToday === null || current.dueToday !== button.dueToday) return false;
+        if (!current.amountMatches) {
+          throw new Error(`账单地址填写后 Due today 为 $${current.dueToday.toFixed(2)}，与所选 $${proofContext.planAmount}.00 不符，未提交付款`);
+        }
         assertTaskActive();
         // 鼠标提交开始后就可能扣款，中途终止不能当作未支付；结果未确认时记录待核实提示。
         proofContext.onPaymentSubmitted?.();
@@ -2133,15 +2176,14 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
         onStep(`等待 Pro 配置页，选择 ${selection.label} 并核对单选状态`);
         await selectProCheckoutAmount(page, selection.amount);
       }
-      // 两条路径都必须核对最终 Due today；配置页选档还要重新核对选中态，不能把默认价当成目标规格。
+      // 地址未填写时税费属于暂估，只核对结账页和选中档位。
       await waitForValue(
-        async () => ({...await evaluate(page, `(${inspectProCheckout.toString()})(${JSON.stringify(selection.amount)})`),
-          selectionConfirmed: !configureAtCheckout || Boolean((await readProCheckoutOptions(page, selection.amount))?.selected)}),
-        (state) => state?.checkout && state.pro && state.amountMatches && state.selectionConfirmed,
+        () => readProCheckoutState(page, selection.amount, configureAtCheckout),
+        state => state?.checkout && state.pro && state.tierConfirmed,
         CHECKOUT_WAIT_MILLISECONDS,
-        `Pro 结账页未就绪或 Due today 不等于 $${selection.amount}.00，已停止支付流程`,
+        `未能确认 Pro 结账页的 $${selection.amount} 档位`,
       );
-      onStep(`Pro ${selection.label} 已确认，Due today 为 $${selection.amount}.00`);
+      onStep(`已确认 Pro ${selection.label}，将在账单地址填写后核对应付金额`);
     } else {
       await waitForCheckout(page);
       onStep(`选择 ${selection.multiplier} 套餐并等待价格更新`);
@@ -2152,16 +2194,22 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
     await fillStripeCard(profile.debugPort, row, onStep);
     onStep('银行卡号、有效期和 CVV 已全部输入，Stripe 最终校验通过');
 
-    if (hasBillingAddressInRow(row)) {
-      onStep('选择美国并用键盘输入当前行账单地址');
-      await fillStripeBillingAddress(profile.debugPort, row, onStep);
-    } else {
-      onStep('检查付款页已有账单地址');
-      await verifyExistingStripeBillingAddress(profile.debugPort);
-    }
+    const checkoutUpdates = selection.amount ? await watchCheckoutUpdates(page) : null;
+    try {
+      if (hasBillingAddressInRow(row)) {
+        onStep('选择美国并用键盘输入当前行账单地址');
+        await fillStripeBillingAddress(profile.debugPort, row, onStep);
+      } else {
+        onStep('检查付款页已有账单地址');
+        await verifyExistingStripeBillingAddress(profile.debugPort);
+      }
 
-    onStep('账单地址已填写，点击 Subscribe');
-    await clickSubscribeAndAwaitResult(page, profile.debugPort, onStep, proofContext);
+      await clickSubscribeAndAwaitResult(page, profile.debugPort, onStep, {
+        ...proofContext, checkoutUpdates, planAmount:selection.amount, requireCheckoutOptions:selectionStage === 'checkout',
+      });
+    } finally {
+      checkoutUpdates?.close();
+    }
     // 仅明确支付成功后才进入附加任务，点击/处理中/拒付都不能当作成功。
     proofContext.onPaymentConfirmed();
     onStep('支付成功，开始处理已勾选的附加选项');

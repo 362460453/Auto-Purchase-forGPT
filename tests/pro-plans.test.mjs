@@ -209,7 +209,7 @@ test('Pro 没有自己的购买按钮时不能爬到其他产品的购买按钮'
 
 const readCheckout = (amount, text, path = '/checkout/example') => vm.runInNewContext(
   `(${inspectProCheckout.toString()})(${JSON.stringify(amount)})`,
-  { document: { body: { innerText: text } }, location: { pathname: path } },
+  { document: { body: { innerText: text } }, location: { origin:"https://chatgpt.com", pathname: path } },
 );
 
 test('核对 Due today 而非侧边月费，错误金额及其他页面不得满足结账条件', () => {
@@ -220,6 +220,10 @@ test('核对 Due today 而非侧边月费，错误金额及其他页面不得满
   assert.equal(readCheckout('500', 'Pro $500 / month Due today $100.00').amountMatches, false);
   assert.equal(readCheckout('500', 'Pro $500 / month').amountMatches, false);
   assert.equal(readCheckout('500', 'Pro Due today $500.01').amountMatches, false);
+  for (const text of ['Due today $500.001', 'Due today $500,01', 'Due today $500.00 Due today $100.00']) {
+    assert.equal(readCheckout('500', text).amountMatches, false);
+  }
+  assert.equal(readCheckout('200', 'ChatGPT Pro Monthly subscription $100.00 Due today $200.00').monthlyMatches, false);
   assert.equal(readCheckout('500', 'Plus Due today $500.00').pro, false);
   assert.equal(readCheckout('500', 'Pro Due today $500.00', '/').checkout, false);
 });

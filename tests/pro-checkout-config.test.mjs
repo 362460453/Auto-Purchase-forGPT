@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import {AsyncLocalStorage} from 'node:async_hooks';
+import {waitForSubscriptionPayment} from '../src/automation/payment-wait.mjs';
 import * as plans from '../src/automation/pro-plans.mjs';
 
 const amounts = ['100', '200', '500'];
 const values = ['chatgptprolite', 'chatgptpro', 'chatgptpromax'];
-function checkoutFixture({selected='100', due=selected, label='Pro plan', origin='https://chatgpt.com', path='/checkout/example', duplicateGroup=false, available=true, disabled=false, entries=amounts, wrongValue=false, checked=selected ? [selected] : []} = {}) {
+function checkoutFixture({selected='100', due=selected, monthly=selected, submitEnabled=true, label='Pro plan', origin='https://chatgpt.com', path='/checkout/example', duplicateGroup=false, available=true, disabled=false, entries=amounts, wrongValue=false, checked=selected ? [selected] : []} = {}) {
   const node = (text, x, attrs={}) => ({innerText:text, textContent:text,
     getAttribute:key=>attrs[key] ?? null,
     getBoundingClientRect:()=>({left:x,top:100,width:80,height:40})});
@@ -17,10 +18,11 @@ function checkoutFixture({selected='100', due=selected, label='Pro plan', origin
     assert.equal(selector,'[role="radio"]'); // 实机还有隐藏 input 镜像，不能混进可点击控件。
     return radios;
   }};
+  const submit = {...node('Upgrade to Pro',700),disabled:!submitEnabled};
   return {location:{origin,pathname:path},innerWidth:1200,innerHeight:800,getComputedStyle:()=>({visibility:'visible'}),document:{
-    body:{innerText:`Configure your plan Pro plan Due today $${due}.00`},
+    body:{innerText:`Configure your plan Pro plan Monthly subscription $${Number(monthly).toFixed(2)} Due today $${Number(due).toFixed(2)}`},
     getElementById:id=>id==='pro-plan-label'?node(label,100):null,
-    querySelectorAll:selector=>selector==='[role="radiogroup"]'&&available?[group,...(duplicateGroup?[group]:[])]:[],
+    querySelectorAll:selector=>selector==='button,[role="button"]'?[submit]:selector==='[role="radiogroup"]'&&available?[group,...(duplicateGroup?[group]:[])]:[],
   }};
 }
 const inspect = (amount, options) => vm.runInNewContext(`(${plans.inspectProCheckoutOptions.toString()})(${JSON.stringify(amount)})`,checkoutFixture(options));
@@ -49,47 +51,72 @@ function entryFixture(){
 }
 const source=(await readFile(new URL('../src/automation/gpt-upgrade.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'').replace(/^export /gm,'');
 
-async function runFlow(amount,{wrongDue=false,ignoreSelection=false}={}){
-  let clock=0, phase='home', enteredAt, changedAt, selected='100', filled=false, entryClicks=0, optionClicks=0, seeAllClicks=0;
-  const context=vm.createContext({...plans,AsyncLocalStorage,AbortController,Date:{now:()=>clock},setTimeout:(fn,ms)=>{clock+=ms;fn();}});
+async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), ignoreSelection=false,
+  savedAddress=false, pricingSelection=false, quoteDelay=4000, enableDelay=0}={}) {
+  let clock=0, phase='home', enteredAt, addressAt, selected='100', filled=false, entryClicks=0, optionClicks=0, seeAllClicks=0;
+  let clicks=0, submitted=0, confirmed=0, pending=false;
+  const listeners=new Map();
+  const context=vm.createContext({...plans,waitForSubscriptionPayment,AsyncLocalStorage,AbortController,
+    Date:{now:()=>clock},setTimeout:(fn,ms)=>{clock+=ms;fn();}});
   vm.runInContext(source,context);
-  const page={close(){},command:async(method,params)=>{
+  const page={close(){},on(method,fn){listeners.set(method,fn);return ()=>listeners.delete(method);},command:async(method,params)=>{
     if(method!=='Input.dispatchMouseEvent'||params.type!=='mouseReleased')return{};
-    if(phase==='pricing'&&params.x===450){entryClicks++; phase='checkout';enteredAt=clock;return{};}
+    if(phase==='pricing'&&params.x===450){entryClicks++;phase='checkout';enteredAt=clock;return{};}
+    if(params.x===740){
+      assert.ok(filled && addressAt !== undefined && clock-addressAt>=Math.max(enableDelay,quoteDelay));
+      assert.equal(finalDue,Number(amount)); clicks++;return{};
+    }
     const index=[140,240,340].indexOf(params.x);
-    assert.ok(phase==='checkout'&&index>=0,'不能点击套餐以外或付款控件');
-    optionClicks++;changedAt=clock;if(!ignoreSelection)selected=amounts[index];return{};
+    assert.ok(phase==='checkout'&&index>=0);
+    optionClicks++;if(!ignoreSelection)selected=amounts[index];return{};
   }};
   context.connectChatGptPage=async()=>page;
   context.fillLoginIfNeeded=async()=>{};
   context.ensurePersonalPlanType=async()=>{};
   context.readHomeUpgradeEntry=async()=>({text:'Upgrade',region:'top-right'});
   context.clickAndConfirm=async(_page,text)=>{if(text==='See all plans')seeAllClicks++;else phase='pricing';};
+  if(pricingSelection) context.selectProAmount=async()=>{selected=amount;return 'pricing';};
   context.evaluate=async(_page,expression)=>{
     if(expression.includes('inspectProPricingCard'))return vm.runInNewContext(expression,entryFixture());
     if(expression.includes('inspectProCheckout')){
-      const due=wrongDue?'500.01':changedAt!==undefined&&clock-changedAt<120000?'100':selected;
-      return vm.runInNewContext(expression,checkoutFixture({selected,due,available:phase==='checkout'&&clock-enteredAt>=90000}));
+      const ready=addressAt!==undefined && clock-addressAt>=quoteDelay;
+      if(pending && ready){pending=false;listeners.get('Network.loadingFinished')({requestId:'tax'});}
+      return vm.runInNewContext(expression,checkoutFixture({selected,due:ready?finalDue:initialDue,
+        submitEnabled:addressAt!==undefined && clock-addressAt>=enableDelay,
+        available:!pricingSelection && phase==='checkout' && clock-enteredAt>=90000}));
     }
     if(expression.includes('Getting your plan ready'))return phase==='checkout';
     return{origin:'https://chatgpt.com',pathname:'/',hash:'',ready:true};
   };
-  context.fillStripeCard=async()=>{filled=true;assert.equal(selected,amount);throw Error('verified-stop-before-card');};
-  const flow=()=>context.runWithTaskBudget(()=>context.openChatGptAndPreparePayment({debugPort:1},{},'Pro',{amount,label:`$${amount} / 月`},()=>{},()=>{},()=>{}),()=>clock<600000,600000);
-  await assert.rejects(flow,wrongDue||ignoreSelection?/超过 10 分钟/:/verified-stop-before-card/);
-  assert.equal(filled,!(wrongDue||ignoreSelection));
-  assert.equal(entryClicks,1);
-  assert.equal(seeAllClicks,0);
-  assert.equal(optionClicks,amount==='100'?0:1);
-  assert.ok(clock>=90000,'配置页延迟 90 秒仍使用整行剩余预算');
-  if(!wrongDue&&!ignoreSelection&&amount!=='100')assert.ok(clock-changedAt>=120000,'等待 Due today 更新后才到填卡边界');
-  return clock;
+  context.fillStripeCard=async()=>{assert.equal(selected,amount);filled=true;};
+  const address=async()=>{assert.ok(filled);addressAt=clock;pending=true;
+    listeners.get('Network.requestWillBeSent')({type:'Fetch',requestId:'tax',request:{url:'https://chatgpt.com/fixture'}});
+  };
+  context.fillStripeBillingAddress=savedAddress?assert.fail:address;
+  context.verifyExistingStripeBillingAddress=savedAddress?address:assert.fail;
+  context.readSubscribeOutcome=async()=>({});
+  context.readSubscribeProgress=async()=>({success:clicks===1});
+  context.runPostPurchaseActions=async()=>{};
+  const row=savedAddress?{}:{billingName:'fixture',billingAddressLine1:'fixture',billingCity:'fixture',billingState:'OR',billingPostalCode:'00000'};
+  const flow=()=>context.runWithTaskBudget(()=>context.openChatGptAndPreparePayment({debugPort:1},row,'Pro',{amount,label:`$${amount} / 月`},
+    ()=>{},()=>{},()=>{},{rechargeType:'ads',onPaymentSubmitted:()=>submitted++,onPaymentConfirmed:()=>confirmed++}),()=>clock<600000,600000);
+  if(ignoreSelection) await assert.rejects(flow,/超过 10 分钟/);
+  else if(finalDue!==Number(amount)) await assert.rejects(flow,error=>error.message.includes(`Due today 为 $${finalDue.toFixed(2)}`) && error.message.includes('未提交付款'));
+  else await flow();
+  const expectedClicks=Number(!ignoreSelection && finalDue===Number(amount));
+  assert.equal(filled,!ignoreSelection);assert.equal(addressAt!==undefined,!ignoreSelection);
+  assert.equal(entryClicks,1); assert.equal(seeAllClicks,0);
+  assert.equal(optionClicks,amount==='100'||pricingSelection?0:1);
+  assert.deepEqual([submitted,clicks,confirmed],[expectedClicks,expectedClicks,expectedClicks]);
 }
 
-test('无规格 Pro → Get started → 延迟配置页 → 目标金额与 Due today 同步后才进入填卡',async()=>{
+test('三档 Pro 的暂估含税金额不阻止填卡，账单地址重算后精确匹配才提交一次',async()=>{
   for(const amount of amounts)await runFlow(amount);
 });
-test('配置页金额不匹配或单选未生效时等待整行上限，不填写卡且不重复购买',async()=>{
-  assert.ok(await runFlow('200',{wrongDue:true})>=600000);
-  assert.ok(await runFlow('200',{ignoreSelection:true})>=600000);
+test('选档未生效时不填卡；完成地址或核实已有地址后，应付偏高、偏低均不提交',async()=>{
+  await runFlow('200',{ignoreSelection:true});
+  await runFlow('200',{initialDue:200,finalDue:217.75,quoteDelay:9000});
+  await runFlow('200',{finalDue:199.99,savedAddress:true});
+  await runFlow('200',{pricingSelection:true,finalDue:217.75});
+  await runFlow('200',{pricingSelection:true,savedAddress:true,enableDelay:8000});
 });

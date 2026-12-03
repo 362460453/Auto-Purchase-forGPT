@@ -1,3 +1,4 @@
+import {createTaskHistory} from '../src/task-history.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -129,7 +130,7 @@ test('待核实付款从日志恢复且不会被当作支付成功，后续明�
 test('终止接口按批次令牌和原行号定位，拒绝错误令牌/排队/结束行，待核实日志不丢保护',async()=>{
   let serverSource=(await readFile(new URL('../server.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'');
   serverSource=serverSource.replace("fileURLToPath(new URL('.', import.meta.url))","'/tmp/fixture'");
-  const context=vm.createContext({...path,createPaidProfiles,createJobResults,process:{env:{},on(){}},
+  const context=vm.createContext({...path,createTaskHistory,createPaidProfiles,createJobResults,process:{env:{},on(){}},
     readdir:async()=>[],mkdir:async()=>{},http:{createServer:()=>({listen(){}})},console});
   await vm.runInContext(`(async()=>{${serverSource}\nglobalThis.handle=handleRequest;globalThis.persist=persistedEvent;globalThis.addJob=(id,controls)=>{jobs.set(id,{rowControls:controls});return privateResults.create(id);};})()`,context);
   let stops=0;

@@ -1,3 +1,4 @@
+import { loadRecentHistory, scheduleHistoryRefresh, rememberHistoryEmails } from './task-history.js';
 import { twoFactorStatusText, cpaStatusText, invoiceStatusText } from './task-export.js';
 import { buildResultsExcel } from './task-excel.js';
 
@@ -318,15 +319,8 @@ $('#download-template').addEventListener('click', (event) => {
   link.click();
   URL.revokeObjectURL(link.href);
 });
-function appendEventLog(payload) {
-  const timestamp = new Date(payload.timestamp || Date.now()).toLocaleString('zh-CN', {hour12:false});
-  const item = document.createElement('li');
-  item.textContent = `[${timestamp}] ${payload.message || payload.type}`;
-  $('#events').prepend(item);
-  while ($('#events').children.length > 1000) $('#events').lastElementChild.remove();
-  $('#events').classList.toggle('scrollable', $('#events').children.length > 10);
-}
-fetch('/api/logs').then((response) => response.ok ? response.json() : []).then((logs) => logs.forEach(appendEventLog)).catch(() => {});
+$('#refresh-history').addEventListener('click', loadRecentHistory);
+void loadRecentHistory();
 async function refreshPrivateResults() {
   const accesses = resultAccesses;
   for (const access of accesses) {
@@ -371,8 +365,9 @@ function mergeAdditionalResult(previous,payload,options,jobId) {
 const events = new EventSource('/api/events');
 events.onmessage = (event) => {
   const payload = JSON.parse(event.data);
+  if (['job_started','row_cancelled','row_failed','row_succeeded','additional_finished','job_finished','job_failed'].includes(payload.type)) scheduleHistoryRefresh();
   if (activeResultAccess && payload.jobId && payload.jobId !== activeResultAccess.jobId) return;
-  $('#activity').textContent = payload.message || payload.type;
+  $('#activity').textContent = payload.message || (payload.type === 'job_finished' ? '本批任务已结束' : '');
   if (payload.type === 'job_stop_requested') { stopRequested = true; renderRows(); }
   if (payload.type === 'job_finished' || payload.type === 'job_failed') {
     jobRunning = false; stopRequested = false;
@@ -446,7 +441,7 @@ events.onmessage = (event) => {
     $('#discovered-plans').hidden = false;
     $('#discovered-plans').innerHTML = `<span>浏览器识别到的个人版套餐：</span> ${payload.plans.map((plan) => `<b>${escapeHtml(plan.title)}</b>`).join(' · ')}`;
   }
-  appendEventLog(payload);
+
 };
 
 function hideReasonZoom() {
@@ -628,6 +623,7 @@ async function startAdditional(index, option) {
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || '附加任务启动失败');
     activeResultAccess = {jobId:body.jobId, resultToken:body.resultToken};
+    rememberHistoryEmails(body.jobId, [{__uiIndex:index,email:row.email}]);
     resultAccesses.push(activeResultAccess);
     rowStates[index].jobId = body.jobId;
     void refreshPrivateResults().catch(error => { $('#activity').textContent = error.message; });
@@ -670,6 +666,7 @@ async function startJob(taskRows) {
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || '任务启动失败');
     activeResultAccess = {jobId:body.jobId, resultToken:body.resultToken};
+    rememberHistoryEmails(body.jobId, taskRows);
     resultAccesses.push(activeResultAccess);
     for (const row of taskRows) rowStates[row.__uiIndex] = {...rowStates[row.__uiIndex], jobId:body.jobId};
     void refreshPrivateResults().catch(error => { $('#activity').textContent = error.message; });

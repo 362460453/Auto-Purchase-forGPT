@@ -141,13 +141,21 @@ export function inspectProCheckoutOptions(expectedAmount) {
 
 export function inspectProCheckout(expectedAmount) {
   const text = String(document.body?.innerText || '').replace(/\s+/g, ' ').trim();
-  const due = text.match(/Due today\s*(?:USD\s*)?\$\s*([\d,]+(?:\.\d{2})?)/i);
-  // 只校验 Due today，不拿侧边套餐价格代替实际本次应付；不一致时禁止进入卡资料填写。
+  // 月费识别档位，Due today 单独识别含税应付。金额缺失、重复或不完整时不猜测。
+  const amountAfter = label => {
+    const parts = text.split(label);
+    if (parts.length !== 2) return null;
+    const match = parts[1].match(/^\s*(?:USD\s*)?\$\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{2})?)(?=\s|$)/i);
+    return match ? Number(match[1].replace(/,/g, '')) : null;
+  };
+  const dueToday = amountAfter(/\bDue today\b/i);
+  const monthly = /\bMonthly subscription\b/i;
   return {
-    checkout: /\/checkout\//.test(location.pathname),
-    pro: /\bPro\b/.test(text),
-    dueToday: due ? Number(due[1].replace(/,/g, '')) : null,
-    amountMatches: Boolean(due && Number(due[1].replace(/,/g, '')) === Number(expectedAmount)),
+    checkout: location.origin === 'https://chatgpt.com' && /^\/checkout\//.test(location.pathname),
+    pro: /\bChatGPT Pro\b|\bPro plan\b|^Pro\b/i.test(text),
+    monthlyMatches: !monthly.test(text) || amountAfter(monthly) === Number(expectedAmount),
+    dueToday,
+    amountMatches: dueToday !== null && dueToday === Number(expectedAmount),
   };
 }
 
@@ -165,7 +173,7 @@ export function inspectCheckoutSubmitButton() {
   if (candidates.length !== 1) return absent;
   const button = candidates[0];
   const rect = button.getBoundingClientRect();
-  return { found: true, enabled: !button.disabled && button.getAttribute('aria-disabled') !== 'true',
+  return { found: true, enabled: !button.disabled && button.getAttribute('aria-disabled') !== 'true' && button.getAttribute('aria-busy') !== 'true',
     point: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
     viewport: { width: innerWidth, height: innerHeight },
     label: normalize(button.innerText || button.textContent || button.getAttribute('aria-label')) };

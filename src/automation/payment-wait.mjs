@@ -2,7 +2,7 @@
 export async function waitForSubscriptionPayment({ readButton, readOutcome, submit, wait, isActive = () => true, onStep = () => {} }) {
   let submitted = false;
   let processingReported = false;
-  onStep('账单地址已填写，持续等待结账订阅按钮启用或明确失败提示');
+  onStep('账单地址已填写，等待结账按钮启用并核对最终 Due today');
   while (isActive()) {
     const outcome = await readOutcome(submitted);
     if (outcome?.error) throw new Error(outcome.error);

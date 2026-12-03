@@ -1,3 +1,4 @@
+import {createTaskHistory} from '../src/task-history.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -72,7 +73,7 @@ test('发票 HTTP 只接受正确批次令牌及原行号，文件路径和下�
  const path=await import('node:path');const {createPaidProfiles}=await import('../src/paid-profiles.mjs');
  let source=(await readFile(new URL('../server.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'').replace("fileURLToPath(new URL('.', import.meta.url))","'/tmp/fixture'");
  const name='invoice-00000000-0000-0000-0000-000000000000.pdf';let fileReads=0;
- const context=vm.createContext({...path,invoiceDirectory:'/tmp/invoice-fixture',createPaidProfiles,createJobResults,process:{env:{},on(){}},
+ const context=vm.createContext({...path,invoiceDirectory:'/tmp/invoice-fixture',createTaskHistory,createPaidProfiles,createJobResults,process:{env:{},on(){}},
   readdir:async()=>[],mkdir:async()=>{},http:{createServer:()=>({listen(){}})},console,readFile:async p=>{assert.equal(p,'/tmp/invoice-fixture/'+name);fileReads++;return Buffer.from('%PDF-fixture');}});
  await vm.runInContext(`(async()=>{${source}\nglobalThis.handle=handleRequest;globalThis.persist=persistedEvent;globalThis.seed=()=>{const token=privateResults.create('one');privateResults.capture({jobId:'one',index:3,invoiceFileName:'${name}'});return token;};})()`,context);
  const token=context.seed();

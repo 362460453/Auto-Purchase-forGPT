@@ -29,7 +29,7 @@ function uiFixture() {
     localStorage:{getItem:() => null, setItem:() => {throw Error('不应写入设置');}},
     document:{querySelector:element, querySelectorAll:selector => selector === 'input[name="additionalOptions"]:checked' ? options : [],
       addEventListener(){}, createElement:() => ({textContent:'', click(){downloadedName=this.download;}})},
-    EventSource:class {},
+    EventSource:class {}, loadRecentHistory(){}, scheduleHistoryRefresh(){}, rememberHistoryEmails(){},
     fetch:async (url, init) => {
       if (url === '/api/logs') return {ok:true, json:async () => []};
       if (url === '/api/jobs') return {ok:true, json:async () => ({jobId:'fixture-job', resultToken:'fixture-token'})};
@@ -167,7 +167,7 @@ test('前端从对应批次私有接口取得 Key，完成事件不清空 Key，
   const csv = vm.runInContext('JSON.stringify(buildResultsRows(rows, rowStates))', context);
   assert.ok(csv.includes('JBSWY3DPEHPK3PXP'));
   assert.ok(csv.includes('已启用，Key 已保存'));
-  assert.ok(!elements.get('#events').children.some(item => item.textContent.includes('JBSWY3DPEHPK3PXP')));
+  assert.ok(!elements.get('#activity').textContent.includes('JBSWY3DPEHPK3PXP'));
   assert.equal(vm.runInContext('canRetryRow(0)', context), false);
 });
 

@@ -1,3 +1,4 @@
+import {createTaskHistory} from '../src/task-history.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -51,7 +52,7 @@ test('批量附加任务可终止本行并继续下一行，停止排队不会�
 
 test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加不要求付款记录、不接收卡资料',async()=>{
  let server=(await readFile(new URL('../server.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'').replace("fileURLToPath(new URL('.', import.meta.url))","'/tmp/fixture'");
- const calls=[];const c=vm.createContext({...path,createPaidProfiles,createJobResults,resolveProSelection,resolveAdditionalOptions,process:{env:{},on(){}},crypto:{randomUUID},readdir:async()=>[],mkdir:async()=>{},appendFile:async()=>{},http:{createServer:()=>({listen(){}})},console,
+ const calls=[];const c=vm.createContext({...path,createTaskHistory,createPaidProfiles,createJobResults,resolveProSelection,resolveAdditionalOptions,process:{env:{},on(){}},crypto:{randomUUID},readdir:async()=>[],mkdir:async()=>{},appendFile:async()=>{},http:{createServer:()=>({listen(){}})},console,
   runUpgradeJob:async input=>{calls.push({kind:'purchase',input});return[];},runAdditionalJob:async input=>{calls.push({kind:'single',input});return[];},runAdditionalBatch:async input=>{calls.push({kind:'additional',input});return[];}});
  await vm.runInContext(`(async()=>{${server}\nglobalThis.handle=handleRequest;globalThis.markPaid=serial=>paidProfiles.capture({type:'row_payment_confirmed',serialNumber:serial});globalThis.markReview=serial=>paidProfiles.capture({type:'row_cancelled',serialNumber:serial,paymentReviewRequired:true});})()`,c);
  async function request(input,url='/api/jobs'){

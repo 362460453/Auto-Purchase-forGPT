@@ -1,0 +1,65 @@
+// 历史按批次和原始行号归并；热重启后，缺少终态的旧任务只能标为结果未确认。
+export function createTaskHistory(events = []) {
+  const batches = new Map();
+  function capture(event) {
+    if (!event.jobId) return;
+    let batch = batches.get(event.jobId);
+    if (!batch) {
+      batch = {id:event.jobId, started:event.timestamp, title:'任务', rows:new Map(), ended:'', expected:0};
+      batches.set(event.jobId, batch);
+    }
+    function rowFor(index) {
+      if (!batch.rows.has(index)) batch.rows.set(index, {index, serial:'', status:'排队中', detail:''});
+      return batch.rows.get(index);
+    }
+    const message = event.message || '';
+    if (event.type === 'job_started') {
+      batch.started = event.timestamp;
+      batch.title = event.historyTitle || message.split('已启动')[0] || '任务';
+      batch.expected = Number(message.match(/已启动：\s*(\d+) 条/)?.[1] || 0);
+      for (const item of event.historyRows || []) rowFor(item.index).serial = item.serial;
+    }
+    if (['job_finished','job_failed'].includes(event.type)) {
+      batch.ended = event.timestamp;
+      batch.failed = event.type === 'job_failed';
+    }
+    const prefix = /^第 (\d+) 条 \/ (?:AdsPower ([^：]+)|谷歌无痕模式)：/.exec(message);
+    const index = event.index ?? (prefix ? Number(prefix[1]) - 1 : undefined);
+    if (!Number.isInteger(index) || index < 0) return;
+    const row = rowFor(index);
+    row.serial ||= event.serialNumber || prefix?.[2] || '';
+    // 最后一个步骤供中断诊断；迟到的普通步骤不能覆盖已经确认的结果。
+    if (row.finished) return;
+    row.detail = message.slice(prefix?.[0].length || 0) || row.detail;
+    row.status = '执行中';
+    switch (event.type) {
+      case 'row_succeeded': row.status = /未完成|中断|终止剩余/.test(message) ? '已付款·附加异常' : '已完成'; break;
+      case 'row_cancelled': row.status = event.paymentReviewRequired ? '付款待核实' : '已取消'; break;
+      case 'row_failed': row.status = '失败'; break;
+      case 'additional_finished':
+        row.status = event.additionalStatus === 'cancelled' ? '已取消'
+          : event.additionalStatus === 'failed' || /未完成|失败/.test(message) ? '失败' : '已完成';
+        break;
+      default: return;
+    }
+    row.finished = event.timestamp;
+  }
+  function describe(batch, active, includeRows) {
+    const rows = [...batch.rows.values()].sort((a,b) => a.index - b.index)
+      .map(row => !active && !row.finished ? {...row,status:'结果未确认'} : row);
+    const count = status => rows.filter(row => row.status === status).length;
+    const total = Math.max(rows.length, batch.expected);
+    const completed = count('已完成'), cancelled = count('已取消'), failed = count('失败');
+    const exceptions = count('已付款·附加异常') + count('付款待核实');
+    const unknown = active ? 0 : total - completed - cancelled - failed - exceptions;
+    const status = active ? '执行中' : batch.failed || failed || exceptions ? '有异常'
+      : !batch.ended || unknown ? '结果未确认' : cancelled ? '含取消' : '已完成';
+    return {id:batch.id, started:batch.started, ended:batch.ended, title:batch.title, status, total,
+      completed, failed, cancelled, exceptions, unknown, ...(includeRows ? {rows} : {})};
+  }
+  events.forEach(capture);
+  return {capture,
+    list:active => [...batches.values()].sort((a,b) => b.started.localeCompare(a.started)).slice(0,1000)
+      .map(batch => describe(batch, active.has(batch.id), false)),
+    get:(id,active) => batches.has(id) ? describe(batches.get(id), active.has(id), true) : null};
+}
