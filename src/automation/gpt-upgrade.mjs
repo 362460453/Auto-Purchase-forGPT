@@ -6,14 +6,14 @@ import { startGoogleIncognitoBrowser, stopGoogleIncognitoBrowser } from './googl
 import { inspectLatestInvoice, inspectInvoiceDownload, downloadInvoicePdf } from './invoice.mjs';
 import { inspectBillingProof, setBillingBrowserZoom, readBillingBrowserZoom } from './billing-proof.mjs';
 import { screenshotDirectory } from '../temp-screenshots.mjs';
-import { resolveProSelection, inspectPersonalPlanType, inspectPricingPage, inspectProPricingCard, inspectProCheckoutOptions, inspectProCheckout, inspectCheckoutSubmitButton } from './pro-plans.mjs';
+import { resolveProSelection, inspectPersonalPlanType, inspectPricingPage, inspectPricingNavigation, inspectProPricingCard, inspectProCheckoutOptions, inspectProCheckout, inspectCheckoutSubmitButton } from './pro-plans.mjs';
 import { resolveAdditionalOptions, completePostPurchase, initialPostPurchaseResult, interruptedPostPurchaseResult } from './post-purchase.mjs';
 import { inspectAuthenticator, configureAuthenticator } from './two-factor.mjs';
 import { createEmailVerificationDriver, verifyEmailChallenge } from './email-verification.mjs';
 import { exportCodexCredential } from './codex-oauth.mjs';
 import { createCodexDriver, inspectLoginInput } from './codex-driver.mjs';
 import { waitForSubscriptionPayment } from './payment-wait.mjs';
-import { LOGIN_SELECTORS, inspectLoginPage, loginStateKind, assertLoginState } from './login-state.mjs';
+import { LOGIN_SELECTORS, inspectLoginPage, inspectProfileMenu, loginStateKind, assertLoginState } from './login-state.mjs';
 
 export const PRODUCTS = ['Pro'];
 
@@ -213,6 +213,7 @@ async function clickExactText(client, text, options = {}) {
   const labels = [text, ...(options.alternateTexts || [])].filter(Boolean);
   const expectedTexts = JSON.stringify(labels);
   const region = options.region || 'any';
+  const selector = options.selector || 'button,a,[role="button"],[role="link"],[role="menuitem"],[role="radio"],[role="tab"],label';
   const readPoint = () => evaluate(client, `(() => {
       const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
       const labels = ${expectedTexts};
@@ -220,7 +221,7 @@ async function clickExactText(client, text, options = {}) {
         const rect = node.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden';
       };
-      const candidates = [...document.querySelectorAll('button,a,[role="button"],[role="link"],[role="menuitem"],[role="radio"],[role="tab"],label')]
+      const candidates = [...document.querySelectorAll(${JSON.stringify(selector)})]
         .map((node) => {
           const label = normalize(node.innerText || node.textContent || node.getAttribute('aria-label'));
           if (node.disabled || !visible(node) || !labels.includes(label)) return null;
@@ -373,12 +374,80 @@ async function waitForPageText(client, text, timeoutMilliseconds, timeoutMessage
   );
 }
 
+async function readAdsPowerLoginState(page) {
+  return assertLoginState(await evaluate(page, `(() => {
+    const profile = (${inspectProfileMenu.toString()})();
+    return {...(${inspectLoginPage.toString()})(${JSON.stringify(LOGIN_SELECTORS)}, Boolean(profile.point)), profile};
+  })()`));
+}
+
+function isLoggedOutError(error) {
+  return ['not_signed_in', 'account_not_found', 'account_deactivated'].includes(error?.code);
+}
+
+async function prepareAdsPricingPage(page, onStep, findPlans = false) {
+  const read = async () => {
+    await readAdsPowerLoginState(page);
+    return evaluate(page, `(${inspectPricingNavigation.toString()})(${findPlans})`);
+  };
+  // 只处理已知记忆提示，先点框外；遮罩未关闭时允许点击同一个提示的 Got it。
+  let outsideClicked = false, clickedAt = 0, acknowledged = false;
+  return (await waitForValue(async () => {
+    const state = await read();
+    if (!state?.notice) return {state};
+    if (!outsideClicked && state.outside) {
+      onStep('点击记忆提示框外空白区域，等待遮罩消失');
+      await mouseClick(page, state.outside);
+      outsideClicked = true;
+      clickedAt = Date.now();
+    } else if (!acknowledged && state.dismiss && (!outsideClicked || Date.now() - clickedAt >= 2000)) {
+      onStep('确认并关闭记忆提示');
+      await mouseClick(page, state.dismiss);
+      acknowledged = true;
+    }
+    return null;
+  }, Boolean, PRO_CARD_WAIT_MILLISECONDS, '记忆提示框尚未消失')).state;
+}
+
+async function openAllAdsPlans(page, amount, prepare, onStep) {
+  let clickedAt = 0, clicks = 0, previous = null, clickedLink = null;
+  // 滚动、链接稳定及完整 Pro 卡片均使用整行剩余时间；只允许对同一入口补点一次。
+  return waitForValue(async () => {
+    const state = await prepare(true);
+    const card = await readProCard(page, amount);
+    if (card) return card;
+    if (clicks === 2 || (clicks === 1 && Date.now() - clickedAt < 8000)) return null;
+    if (state?.point && (!clickedLink || clickedLink === state.key)) {
+      const stable = previous && previous.key === state.key && Math.abs(previous.point.x - state.point.x) <= 2
+        && Math.abs(previous.point.y - state.point.y) <= 2;
+      if (stable) {
+        assertTaskActive();
+        onStep(clicks ? `重新定位并补点 ${state.label}，等待完整 Pro 卡片` : `点击 ${state.label}，等待完整 Pro 卡片`);
+        await mouseClick(page, state.point);
+        clickedLink = state.key;
+        clicks++;
+        clickedAt = Date.now();
+        previous = null;
+      } else previous = state;
+    } else {
+      previous = null;
+      if (state?.wheel && clicks === 0) {
+        await page.command('Input.dispatchMouseEvent', {type:'mouseWheel', deltaX:0, ...state.wheel});
+      }
+    }
+    return null;
+  }, Boolean, PRO_CARD_WAIT_MILLISECONDS, '套餐入口不可点击或展开后未出现完整 Pro 卡片');
+}
+
 async function readPricingModalState(client) {
   return evaluate(client, `(${inspectPricingPage.toString()})()`);
 }
 
-async function ensurePersonalPlanType(client) {
-  const readState = () => evaluate(client, `(${inspectPersonalPlanType.toString()})()`);
+async function ensurePersonalPlanType(client, prepare) {
+  const readState = async () => {
+    await prepare?.();
+    return evaluate(client, `(${inspectPersonalPlanType.toString()})()`);
+  };
   // 分类未确认时不能进入套餐选择；加载与切换共用整行截止时间，不能提前判失败或默认当作 Personal。
   const deadline = waitDeadline(PRO_CARD_WAIT_MILLISECONDS);
   const inside = state => state?.point && state.point.x >= 0 && state.point.x <= state.viewport.width
@@ -470,12 +539,16 @@ async function readProCard(client, amount) {
   })()`);
 }
 
-async function clickProCard(client, onPlans, amount) {
+async function clickProCard(client, onPlans, amount, prepare) {
+  const readCard = async () => {
+    await prepare?.();
+    return readProCard(client, amount);
+  };
   const expectedAction = amount ? 'Buy now / Upgrade to Pro / Get started / Start now' : 'Upgrade to Pro';
   const cardWaitMilliseconds = amount ? PRO_CARD_WAIT_MILLISECONDS : 5000;
   // AdsPower 继续按卡片实际加载状态轮询，出现即继续；暂停开发的无痕模式保留 5 秒等待。
   const card = await waitForValue(
-    () => readProCard(client, amount),
+    readCard,
     Boolean,
     cardWaitMilliseconds,
     `等待 ${cardWaitMilliseconds / 1000} 秒，仍未找到 ChatGPT Pro / ${expectedAction}`,
@@ -498,7 +571,7 @@ async function clickProCard(client, onPlans, amount) {
       });
     }
     await sleep(300);
-    visibleCard = await readProCard(client, amount);
+    visibleCard = await readCard();
   }
   assertTaskActive();
   if (!visibleCard?.point || visibleCard.point.y < 0 || visibleCard.point.y > visibleCard.viewport.height) {
@@ -506,23 +579,26 @@ async function clickProCard(client, onPlans, amount) {
   }
   // 套餐列表展开后仍会继续排版；按钮稳定一秒后重新读取坐标，避免点击落在旧位置。
   await sleep(1000);
-  visibleCard = await readProCard(client, amount);
+  visibleCard = await readCard();
   if (!visibleCard?.point || visibleCard.point.y < 0 || visibleCard.point.y > visibleCard.viewport.height) {
     throw new Error(`Pro 已识别，但 ${action} 在点击前离开了可视区域`);
   }
   if (amount && visibleCard.selectionStage !== 'checkout' && !visibleCard.selected) throw new Error(`Pro 月费未保持在 $${amount}，停止进入结账`);
   await mouseClick(client, visibleCard.point);
 
-  const readTransition = () => evaluate(client, `(() => {
+  const readTransition = async () => {
+    await prepare?.();
+    return evaluate(client, `(() => {
     const text = document.body?.innerText || '';
     return /\\/checkout\\//.test(location.href) || text.includes('Getting your plan ready');
-  })()`);
+    })()`);
+  };
   try {
     await waitForValue(readTransition, Boolean, 12000, `${action} 已点击，但页面没有进入购买流程`);
   } catch (firstError) {
     if (taskWaitScope.getStore()) throw firstError;
     // React 水合阶段可能吞掉第一次鼠标事件；只重新定位并补点当前 Pro 卡片的购买按钮一次。
-    const retryCard = await readProCard(client, amount);
+    const retryCard = await readCard();
     if (!retryCard?.point || retryCard.point.y < 0 || retryCard.point.y > retryCard.viewport.height) throw firstError;
     if (amount && retryCard.selectionStage !== 'checkout' && !retryCard.selected) throw firstError;
     await mouseClick(client, retryCard.point);
@@ -535,8 +611,11 @@ async function clickProCard(client, onPlans, amount) {
   return action;
 }
 
-async function selectProAmount(client, amount) {
-  const readCard = () => readProCard(client, amount);
+async function selectProAmount(client, amount, prepare) {
+  const readCard = async () => {
+    await prepare?.();
+    return readProCard(client, amount);
+  };
   // 等待 Pro 卡片和价格按钮进入视口，共用整行剩余时间；坐标不稳定时不点击，避免选到邻近套餐。
   const deadline = waitDeadline(15000);
   while (Date.now() < deadline) {
@@ -571,7 +650,10 @@ async function readProCheckoutOptions(client, amount) {
 }
 
 async function selectProCheckoutAmount(client, amount) {
-  const readOptions = () => readProCheckoutOptions(client, amount);
+  const readOptions = async () => {
+    await readAdsPowerLoginState(client);
+    return readProCheckoutOptions(client, amount);
+  };
   // 配置页加载、选中属性和布局均等待整行剩余时间；未找到对应金额时绝不沿用默认 $100 填卡。
   const deadline = waitDeadline(CHECKOUT_WAIT_MILLISECONDS);
   const inViewport = state => state?.optionPoint && state.optionPoint.x >= 0 && state.optionPoint.x <= state.viewport.width
@@ -1381,13 +1463,28 @@ async function clickSubscribeAndAwaitResult(page, debugPort, onStep = () => {}, 
   if (proofContext.rechargeType !== 'google-incognito') {
     if (!proofContext.planAmount || !proofContext.checkoutUpdates) throw new Error('缺少本行最终应付金额的校验条件，未提交付款');
     const readButton = async () => {
+      await readAdsPowerLoginState(page);
       const revision = proofContext.checkoutUpdates.idleRevision();
       const state = await readProCheckoutState(page, proofContext.planAmount, proofContext.requireCheckoutOptions, true);
       return {...state, quoteRevision:revision === proofContext.checkoutUpdates.idleRevision() ? revision : null};
     };
     return waitForSubscriptionPayment({
       readButton,
-      readOutcome: submitted => submitted ? readSubscribeProgress(page, debugPort) : readSubscribeOutcome(page),
+      readOutcome: async submitted => {
+        const outcome = await (submitted ? readSubscribeProgress(page, debugPort) : readSubscribeOutcome(page));
+        // 跳回登录页也会离开结账；必须排除明确掉线，才能把这次跳转记为付款成功。
+        if (submitted && outcome?.success) {
+          try {
+            await readAdsPowerLoginState(page);
+          } catch (error) {
+            if (isLoggedOutError(error)) throw error;
+            assertTaskActive();
+            // 导航刚开始时页面上下文可能被替换，等待新文档，避免把短暂重建写成支付失败。
+            return {processing:true};
+          }
+        }
+        return outcome;
+      },
       submit: async button => {
         // 稳定后重新读取唯一按钮及坐标；按钮重新禁用或离开视口时继续等，绝不强点。
         await sleep(600);
@@ -1542,46 +1639,7 @@ async function verifyExistingStripeBillingAddress(debugPort) {
   }
 }
 
-function readBottomLeftProfilePointExpression() {
-  return `(() => {
-    const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
-    const visible = (node) => {
-      if (!node) return false;
-      const rect = node.getBoundingClientRect();
-      return rect.width > 8 && rect.height > 8 && getComputedStyle(node).visibility !== 'hidden';
-    };
-    // 只查左下角可点击节点，不要扫整页 DOM；首页侧栏可能晚于页面主体出现，由调用方持续轮询。
-    const inBottomLeft = (rect) => rect.left < Math.min(420, innerWidth * 0.45) && rect.bottom > innerHeight * 0.55;
-    const blocked = /^(Upgrade|New chat|Search chats|Log out|Settings|Help|Library|Projects|Scheduled|Plugins|More)$/i;
-    const storeLike = /GPT Store|Explore GPTs|\\bSora\\b/i;
-    const candidates = [...document.querySelectorAll('button,a,[role="button"],[aria-haspopup="menu"],[aria-haspopup="true"]')]
-      .filter((node) => {
-        if (node.disabled || !visible(node)) return false;
-        const rect = node.getBoundingClientRect();
-        if (!inBottomLeft(rect)) return false;
-        const label = normalize(node.getAttribute('aria-label') || node.innerText || node.textContent || '');
-        if (blocked.test(label) || /\\bupgrade\\b/i.test(label) || storeLike.test(label)) return false;
-        return /^Open profile menu$/i.test(label) || /\\b(Pro|Plus|Free|Business|Team|Go|Enterprise)\\b/i.test(label);
-      })
-      .map((node) => {
-        const rect = node.getBoundingClientRect();
-        const label = normalize(node.getAttribute('aria-label') || node.innerText || node.textContent || '');
-        return {
-          profileMenu: /^Open profile menu$/i.test(label),
-          hasPlan: /\\b(Pro|Plus|Free|Business|Team|Go|Enterprise)\\b/i.test(label),
-          x: rect.left + Math.min(28, rect.width / 2),
-          y: rect.top + Math.min(rect.height / 2, 28),
-          top: rect.top,
-          width: rect.width,
-        };
-      });
-    candidates.sort((left, right) => Number(right.profileMenu) - Number(left.profileMenu) || Number(right.hasPlan) - Number(left.hasPlan) || right.width - left.width || right.top - left.top);
-    return {
-      point: candidates[0] || null,
-      viewport: {width: innerWidth, height: innerHeight},
-    };
-  })()`;
-}
+const ACCOUNT_SETTINGS_CONTROLS = '[role="menu"] button,[role="menu"] a,[role="menu"] [role="button"],[role="menuitem"]';
 
 async function readSettingsMenuState(page) {
   return evaluate(page, `(() => {
@@ -1590,7 +1648,8 @@ async function readSettingsMenuState(page) {
       const rect = node.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden';
     };
-    return [...document.querySelectorAll('button,a,[role="button"],[role="menuitem"]')]
+    // 记忆提示也带 Settings，只有账号菜单中的设置入口才代表头像点击成功。
+    return [...document.querySelectorAll(${JSON.stringify(ACCOUNT_SETTINGS_CONTROLS)})]
       .some((node) => !node.disabled && visible(node) && /^(Settings|设置)$/i.test(normalize(node.innerText || node.textContent || node.getAttribute('aria-label'))));
   })()`);
 }
@@ -1664,7 +1723,7 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
     onStep('等待首页左下角头像加载，与整行任务共享剩余时间，出现后立即继续');
     const validPoint = state => Boolean(state?.point) && state.point.x >= 0 && state.point.x <= state.viewport.width
       && state.point.y >= 0 && state.point.y <= state.viewport.height;
-    const readPoint = () => evaluate(homePage, readBottomLeftProfilePointExpression());
+    const readPoint = async () => (await readAdsPowerLoginState(homePage))?.profile;
     const menuOrSettings = async () => await readSettingsPageState(homePage) || await readSettingsMenuState(homePage);
     // 账号菜单已打开或 Settings 已由页面跳转时直接接续，避免再次点头像反而关掉菜单。
     let previousPoint;
@@ -1698,6 +1757,7 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
       'Settings',
       {
         alternateTexts: ['设置'],
+        selector: ACCOUNT_SETTINGS_CONTROLS,
         retryNavigation: true, onStep,
         timeoutMilliseconds: 10000,
         timeoutMessage: '头像菜单里没有找到可点击的 Settings',
@@ -1801,7 +1861,7 @@ async function captureAccountInvoice(page, {debugPort}, onStep = () => {}) {
     onStep('最新交易发票 PDF 已下载');
     return proof;
   }catch(error){
-    return{invoiceFileName:'',invoiceStatus:'failed',invoiceError:`${stage}失败：${/^发票/.test(error.message)?error.message:'浏览器页面或下载连接未就绪，请单独重试'}`};
+    return{invoiceFileName:'',invoiceStatus:'failed',invoiceError:`${stage}失败：${isLoggedOutError(error) || /^发票/.test(error.message) ? error.message : '浏览器页面或下载连接未就绪，请单独重试'}`};
   }finally{
     if(targetId)await (browser||page).command('Target.closeTarget',{targetId}).catch(()=>{});
     invoicePage?.close();browser?.close();extra?.close();
@@ -1990,25 +2050,17 @@ async function completeEmailVerification(page, row, debugPort, onStatus) {
 
 async function fillLoginIfNeeded(page, row, onStatus, rechargeType, debugPort, isActive = () => true) {
   if (rechargeType !== 'google-incognito') {
-    // AdsPower 优先复用登录状态，不读取密码；人工登录等待计入整行 10 分钟，未回到首页绝不进入充值。
+    // 明确未登录立即结束本行。仅仍在加载或已进入安全验证的页面继续用整行时间等待。
     const deadline = waitDeadline(ROW_TIMEOUT_MILLISECONDS);
-    const submitted = new Set();
     const notified = new Set();
     while (isActive() && Date.now() < deadline) {
-      const state = assertLoginState(await evaluate(page, `(${inspectLoginPage.toString()})(${JSON.stringify(LOGIN_SELECTORS)})`));
+      assertTaskActive();
+      const state = await readAdsPowerLoginState(page);
       const kind = loginStateKind(state);
       if (kind === 'home') return;
-      if (['password', 'manual', 'code'].includes(kind) && !notified.has(kind)) {
+      if (['email', 'password', 'manual', 'code'].includes(kind) && !notified.has(kind)) {
         onStatus('ChatGPT 需要登录验证，请在 AdsPower 窗口手动完成密码/验证码或安全验证；本程序不读取密码');
         notified.add(kind);
-      }
-      if (kind === 'email' && !submitted.has(kind)) {
-        await focusAndType(page, LOGIN_SELECTORS.email, row.email, {label:'ChatGPT 登录邮箱'});
-        await clickExactText(page, 'Continue', {timeoutMilliseconds:20000, timeoutMessage:'没有找到登录邮箱后的 Continue'});
-        submitted.add(kind);
-      } else if (kind === 'entry' && !submitted.has(kind)) {
-        await clickExactText(page, state.loginLabel, {timeoutMilliseconds:20000, timeoutMessage:'没有找到 ChatGPT 登录入口'});
-        submitted.add(kind);
       }
       await sleep(DOM_POLL_MILLISECONDS);
     }
@@ -2070,18 +2122,23 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
       && initialPageState?.pathname === '/'
       && !initialPageState?.hash;
 
+    const adsMode = proofContext.rechargeType !== 'google-incognito';
+    if (adsMode) {
+      onStep('检查当前 ChatGPT 登录状态');
+      await readAdsPowerLoginState(page);
+    }
     if (!isChatGptHome) {
       // AdsPower 会恢复上次关闭时的 checkout/#pricing 页面；每条任务必须从首页重新开始状态机。
       onStep('检测到上次残留页面，先返回 chatgpt.com 首页');
       const navigation = await page.command('Page.navigate', { url: 'https://chatgpt.com/' });
-      if (navigation?.errorText) throw new Error(`返回 ChatGPT 首页失败：${navigation.errorText}`);
+      if (navigation?.errorText && (!adsMode || navigation.errorText !== 'net::ERR_ABORTED')) throw new Error(`返回 ChatGPT 首页失败：${navigation.errorText}`);
     } else {
       onStep('AdsPower 当前已在 chatgpt.com 首页');
     }
 
     onStep('等待 chatgpt.com 首页或登录入口加载完成');
     await waitForValue(
-      () => evaluate(page, `(() => {
+      () => adsMode ? readAdsPowerLoginState(page) : evaluate(page, `(() => {
         const emailInput = document.querySelector('input[type="email"], input[name="email"]');
         return {
           ready: document.readyState !== 'loading',
@@ -2091,14 +2148,15 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
           hasEmailInput: Boolean(emailInput),
         };
       })()`),
-      (state) => state?.ready
-        && state?.origin === 'https://chatgpt.com'
-        && ((state.pathname === '/' && !state.hash) || state.hasEmailInput),
+      (state) => state?.ready && (adsMode
+        ? state.origin === 'https://auth.openai.com' || state.origin === 'https://chatgpt.com'
+        : state.origin === 'https://chatgpt.com' && ((state.pathname === '/' && !state.hash) || state.hasEmailInput)),
       30000,
       '已请求返回 chatgpt.com，但 30 秒内没有进入首页或登录入口',
     );
 
-    onStep('处理 ChatGPT 登录');
+    const prepare = selection.amount ? findPlans => prepareAdsPricingPage(page, onStep, findPlans) : undefined;
+    onStep(selection.amount ? '确认 ChatGPT 已登录' : '处理 ChatGPT 登录');
     await fillLoginIfNeeded(page, row, onStatus, proofContext.rechargeType || 'ads', profile.debugPort, proofContext.isActive);
 
     onStep('等待 ChatGPT 首页完全加载并稳定');
@@ -2107,7 +2165,7 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
     onStep('识别首页升级入口');
     // 优先右上角 Upgrade，没有则 Free offer，再没有则 Claim offer；超时说明入口未出现，当前任务失败。
     const entry = await waitForValue(
-      () => readHomeUpgradeEntry(page),
+      async () => { await prepare?.(); return readHomeUpgradeEntry(page); },
       Boolean,
       45000,
       'ChatGPT 首页已打开，但没有找到右上角 Upgrade、Free offer 或 Claim offer',
@@ -2123,7 +2181,7 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
         stabilityMilliseconds: 1000,
         scrollIntoView: entry.region !== 'top-right',
       },
-      () => readPricingModalState(page),
+      async () => { await prepare?.(); return readPricingModalState(page); },
       10000,
       `${entry.text} 已点击，但未确认套餐页（/plans 或 #pricing）及套餐内容加载完成`,
     );
@@ -2131,14 +2189,18 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
 
     if (selection.amount) {
       onStep('确认套餐分类 Personal；若为 Business 则切换');
-      await ensurePersonalPlanType(page);
+      await ensurePersonalPlanType(page, prepare);
       onStep('已确认 Personal 个人套餐');
     }
 
-    const cardWaitMilliseconds = selection.amount ? PRO_CARD_WAIT_MILLISECONDS : 5000;
-    // 新版可能直接显示三档 Pro 或进入配置页的 Pro 卡片；已识别入口就跳过 See all plans。
-    if (!selection.amount || !await readProCard(page, selection.amount)) {
-      onStep('向下滚动到套餐页面底部，寻找 See all plans');
+    // 优先读取已经显示的 Pro 卡片；只有未显示时才尝试打开完整套餐。
+    if (selection.amount) {
+      await prepare();
+      if (!await readProCard(page, selection.amount)) {
+        onStep('在套餐页滚动查找 See all plans / See plan');
+        await openAllAdsPlans(page, selection.amount, prepare, onStep);
+      }
+    } else {
       onStep('点击 See all plans');
       await clickAndConfirm(
         page,
@@ -2151,8 +2213,8 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
           scrollIntoView: true,
         },
         () => readAllPlansState(page, selection.amount),
-        cardWaitMilliseconds,
-        `See all plans 已点击，但等待 ${cardWaitMilliseconds / 1000} 秒仍未显示完整 Pro 卡片`,
+        5000,
+        `See all plans 已点击，但等待 5 秒仍未显示完整 Pro 卡片`,
       );
       onStep('See all plans 已点击，完整套餐列表已加载');
     }
@@ -2162,11 +2224,11 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
     let selectionStage;
     if (selection.amount) {
       onStep(`识别 Pro ${selection.label} 的选档位置`);
-      selectionStage = await selectProAmount(page, selection.amount);
+      selectionStage = await selectProAmount(page, selection.amount, prepare);
       if (selectionStage === 'checkout') onStep(`Pro 卡片没有规格按钮，先进入配置页再选择 ${selection.label}`);
     }
     onStep('Pro 已识别，点击同一卡片内的购买按钮');
-    const buyAction = await clickProCard(page, onPlans, selection.amount);
+    const buyAction = await clickProCard(page, onPlans, selection.amount, prepare);
     onStep(`${buyAction} 已点击，正在进入购买页面`);
 
     onStep('等待 ChatGPT Pro 支付页');
@@ -2178,7 +2240,7 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
       }
       // 地址未填写时税费属于暂估，只核对结账页和选中档位。
       await waitForValue(
-        () => readProCheckoutState(page, selection.amount, configureAtCheckout),
+        async () => { await readAdsPowerLoginState(page); return readProCheckoutState(page, selection.amount, configureAtCheckout); },
         state => state?.checkout && state.pro && state.tierConfirmed,
         CHECKOUT_WAIT_MILLISECONDS,
         `未能确认 Pro 结账页的 $${selection.amount} 档位`,
@@ -2250,6 +2312,7 @@ export async function runAdditionalJob({jobId, row, option, options, paymentConf
   const controller = new AbortController();
   let page;
   let interruptionError;
+  let loginFailure = '';
   let currentStep = '启动 AdsPower';
   let result = initialPostPurchaseResult(selectedOptions);
   const fields = selectedOptions.flatMap(item=>additionalFields[item]);
@@ -2272,6 +2335,7 @@ export async function runAdditionalJob({jobId, row, option, options, paymentConf
     if (!active) { page.close(); throw new Error(ROW_TIMEOUT_MESSAGE); }
     await page.command('Page.enable');
     await page.command('Runtime.enable');
+    await readAdsPowerLoginState(page);
     return runPostPurchaseActions(page, profile, row, {
       jobId, index, verificationPassword, additionalOptions:selectedOptions, isActive:() => active && Date.now() < deadline,
       onPostPurchaseProgress: patch => {
@@ -2283,8 +2347,9 @@ export async function runAdditionalJob({jobId, row, option, options, paymentConf
   }, () => active, deadline, controller.signal);
   try {
     result = await Promise.race([work, interruption.wait]);
-  } catch {
-    const reason = interruptionError?.message || '浏览器未就绪或连接中断，请单独重试';
+  } catch (error) {
+    if (isLoggedOutError(error)) loginFailure = error.message;
+    const reason = interruptionError?.message || loginFailure || '浏览器未就绪或连接中断，请单独重试';
     const pending=selectedOptions.filter(item=>result[`${item==='2fa'?'twoFactor':item}Status`]==='pending');
     result = interruptedPostPurchaseResult(result, reason);
     for(const item of pending)result[`${item==='2fa'?'twoFactor':item}Error`]=`${currentStep}未完成：${reason}`;
@@ -2297,8 +2362,9 @@ export async function runAdditionalJob({jobId, row, option, options, paymentConf
   }
   const proof = selected();
   const additionalStatus=interruptionError?.code==='ROW_STOPPED'?'cancelled':fields.some(key=>key.endsWith('Error')&&proof[key])?'failed':'completed';
+  const summary = additionalStatus === 'completed' ? '已完成' : loginFailure || '有未完成项，请查看附加结果';
   onEvent({type:'additional_finished', index, option, additionalOptions:selectedOptions, paymentConfirmed, purchase:false, additionalStatus, ...proof,
-    message:`${prefix}：${label} ${additionalStatus==='completed'?'已完成':'有未完成项，请查看附加结果'}${paymentConfirmed?'；付款成功状态保留':''}`});
+    message:`${prefix}：${label} ${summary}${paymentConfirmed?'；付款成功状态保留':''}`});
   return [{index, paymentConfirmed, additionalStatus, ...proof}];
 }
 
@@ -2485,10 +2551,11 @@ export async function runUpgradeJob({
         });
         return { index: uiIndex, serialNumber, status: 'succeeded', ...proof };
       }
-      const paymentReviewRequired = stopped && paymentSubmitted;
+      // 点击订阅后若页面转到登录，已无法确认是否扣款，沿用付款待核实状态。
+      const paymentReviewRequired = paymentSubmitted && (stopped || isLoggedOutError(error));
       const reason = `${currentStep}${stopped ? '已终止' : '失败'}：${cause}${paymentReviewRequired ? '；付款已提交但结果未确认，可手动重试；请留意账单是否已扣款' : ''}`;
       // 排队取消和主动终止都不计入批量失败重试；支付已提交时单独保留待核实记录。
-      onEvent({ type: stopped ? 'row_cancelled' : 'row_failed', index: uiIndex, serialNumber,
+      onEvent({ type: stopped || paymentReviewRequired ? 'row_cancelled' : 'row_failed', index: uiIndex, serialNumber,
         paymentReviewRequired, subscriptionType:`${product} / ${selection.label}`,
         message: `${prefix}：${reason}；已结束本行并请求关闭浏览器` });
       return { index: uiIndex, serialNumber, status: paymentReviewRequired ? 'payment_review' : stopped ? 'cancelled' : 'failed', error: reason };

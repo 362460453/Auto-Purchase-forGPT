@@ -94,6 +94,7 @@ test('支付提交后终止只能记录待核实，明确支付成功后终止�
 test('独立截图 CPA 2FA 均可终止，保留本项已取得的秘密，不污染其他项或付款',async()=>{
   for(const option of ['screenshot','cpa','2fa']) {
     const begun=gate(),f=fixture();let closed=0;
+    f.context.readAdsPowerLoginState=async()=>({home:true});
     f.context.connectChatGptPage=async()=>({command:async()=>{},close(){closed++;}});
     f.context.runPostPurchaseActions=async(_p,_profile,_row,proof)=>{
       if(option==='2fa')proof.onPostPurchaseProgress({twoFactorKey:'fixture-key'});

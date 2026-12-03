@@ -6,7 +6,7 @@ import {readFile} from 'node:fs/promises';
 import {createPaidProfiles} from '../src/paid-profiles.mjs';
 import {initialPostPurchaseResult,interruptedPostPurchaseResult,resolveAdditionalOptions} from '../src/automation/post-purchase.mjs';
 import {inspectLoginInput} from '../src/automation/codex-driver.mjs';
-import {LOGIN_SELECTORS, inspectLoginPage, loginStateKind, assertLoginState} from '../src/automation/login-state.mjs';
+import {LOGIN_SELECTORS, inspectLoginPage, inspectProfileMenu, loginStateKind, assertLoginState} from '../src/automation/login-state.mjs';
 const source=(await readFile(new URL('../src/automation/gpt-upgrade.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'').replace(/^export /gm,'');
 
 test('Settings 实际发给浏览器的脚本可执行，兼容弹窗和独立页面', async()=>{
@@ -35,6 +35,7 @@ test('四个附加入口不调用付款，不需卡资料，只返回本项；�
       startAdsPowerProfile:async()=>({debugPort:1}),stopAdsPowerProfile:async()=>{stops++;}});
     vm.runInContext(source,context);
     context.connectChatGptPage=async()=>({command:async()=>{},close:()=>{closes++;}});
+    context.readAdsPowerLoginState=async()=>({home:true});
     context.openChatGptAndPreparePayment=()=>{throw Error('必须禁止调用购买');};
     context.runPostPurchaseActions=async(_page,_profile,_row,proof)=>{
       assert.deepEqual([...proof.additionalOptions],[option]);
@@ -51,7 +52,7 @@ test('四个附加入口不调用付款，不需卡资料，只返回本项；�
 });
 
 test('AdsPower 无密码行通过校验，密码页只等人工登录并确认首页后继续',async()=>{
-  const context=vm.createContext({AsyncLocalStorage, AbortController,LOGIN_SELECTORS,inspectLoginPage,loginStateKind,assertLoginState,setTimeout:fn=>{fn();}});
+  const context=vm.createContext({AsyncLocalStorage, AbortController,LOGIN_SELECTORS,inspectLoginPage,inspectProfileMenu,loginStateKind,assertLoginState,setTimeout:fn=>{fn();}});
   vm.runInContext(source,context);
   const row={adsPowerSerialNumber:'fixture',email:'fixture@example.invalid',cardNumber:'fixture',expires_at:'0931',cvv:'fixture'};
   context.validatePaymentRow(row,'ads');
@@ -81,14 +82,19 @@ test('CPA 输入校验忽略同名隐藏字段并检查可见框焦点',()=>{
   assert.ok(!JSON.stringify(state).includes('fixture'));
 });
 
-test('头像定位精确选 Open profile menu，不误选宽大的首页建议按钮',async()=>{
-  const context=vm.createContext({AsyncLocalStorage, AbortController,});vm.runInContext(source,context);
-  const node=(label,width,top)=>({disabled:false,innerText:label,getAttribute:name=>name==='aria-label'?label:null,
-    getBoundingClientRect:()=>({left:10,top,bottom:top+32,width,height:32})});
-  const result=vm.runInNewContext(context.readBottomLeftProfilePointExpression(),{
-    innerWidth:1200,innerHeight:800,getComputedStyle:()=>({visibility:'visible'}),
-    document:{querySelectorAll:()=>[node('Help me organize my notes',400,650),node('Open profile menu',32,740)]}});
-  assert.equal(result.point.profileMenu,true);assert.equal(result.point.top,740);
+test('侧栏收起时定位底部圆形头像，忽略上方图标和首页建议按钮',()=>{
+  const node=(text,width,top,attrs={})=>({innerText:text,getAttribute:name=>attrs[name] ?? null,
+    getBoundingClientRect:()=>({left:0,right:width,top,bottom:top+40,width,height:40}),contains:hit=>hit===text});
+  const avatar=node('AA',40,748,{'aria-haspopup':'menu'});
+  avatar.querySelectorAll=()=>[{textContent:'AA',getBoundingClientRect:()=>({width:24,height:24})}];
+  const menu=node('Open profile menu',32,740,{'aria-label':'Open profile menu'});
+  const other=node('Store',40,695,{'aria-haspopup':'menu'});
+  const inspect=nodes=>vm.runInNewContext(`(${inspectProfileMenu})()`,{
+    innerWidth:1200,innerHeight:800,getComputedStyle:()=>({visibility:'visible',borderTopLeftRadius:'50%'}),
+    document:{querySelectorAll:()=>nodes,elementFromPoint:(_x,y)=>y===768?'AA':'Open profile menu'}});
+  assert.equal(inspect([other,avatar]).point.y,768);
+  assert.equal(inspect([other,avatar,menu]).point.profileMenu,true);
+  assert.equal(inspect([other]).point,null);
 });
 
 test('付款后头像晚于旧 60 秒仍继续，未出现只在整行上限记录截图异常',async()=>{
@@ -99,9 +105,9 @@ test('付款后头像晚于旧 60 秒仍继续，未出现只在整行上限记�
     const page={command:async()=>({})};
     context.ensureHomePageForBillingProof=async()=>({page,extra:null});
     context.readSettingsPageState=async()=>false;
-    context.evaluate=async()=>{
+    context.readAdsPowerLoginState=async()=>{
       reads++;
-      return {point:clock>=delay?{x:26,y:700}:null,viewport:{width:1200,height:740}};
+      return {profile:{point:clock>=delay?{x:26,y:700}:null,viewport:{width:1200,height:740}}};
     };
     context.mouseClick=async(_page,point)=>{
       assert.ok(clock>=delay);assert.equal(point.y,700);clickedAt=clock;
@@ -179,4 +185,41 @@ test('设置导航坐标连续移动时等待稳定后再点，不点击旧坐�
  context.mouseClick=async(_page,point)=>{clicked=point;};
  await context.runWithTaskBudget(()=>context.clickExactText({},'Billing',{retryNavigation:true}),()=>clock<600000,600000);
  assert.equal(reads,4);assert.equal(clicked.y,380);
+});
+
+test('ChatGPT 登录注册路由和未找到账号会立即报未登录，验证页仍提示人工处理', () => {
+  const read = (path, text, origin='https://chatgpt.com', showEmail=false, showCode=false) => vm.runInNewContext(
+    `(${inspectLoginPage})(${JSON.stringify(LOGIN_SELECTORS)})`, {
+      location:{origin, pathname:path}, innerWidth:1200, innerHeight:800,
+      getComputedStyle:()=>({visibility:'visible'}),
+      document:{readyState:'complete', body:{innerText:text}, querySelectorAll:selector => {
+        if (!(showEmail && selector===LOGIN_SELECTORS.email || showCode && selector===LOGIN_SELECTORS.code)) return [];
+        return [{getBoundingClientRect:()=>({width:240,height:40})}];
+      }},
+    });
+  assert.throws(()=>assertLoginState(read('/auth/login','Log in or sign up','https://chatgpt.com',true)), /ChatGPT 未登录/);
+  assert.throws(()=>assertLoginState(read('/create-account','Create an account','https://auth.openai.com',true)), /ChatGPT 未登录/);
+  assert.throws(()=>assertLoginState(read('/log-in','No account found','https://auth.openai.com',true)), /未找到账号/);
+  assert.equal(loginStateKind(read('/email-verification','Check your email','https://auth.openai.com',false,true)), 'code');
+  assert.equal(loginStateKind(read('/auth/login','Verify you are human')), 'manual');
+  assert.equal(loginStateKind(read('/','')), 'loading');
+});
+
+test('独立附加任务发现未登录时跳过所有动作并报告原因', async () => {
+  const events=[];
+  let stopped=0;
+  const context=vm.createContext({AsyncLocalStorage,AbortController,resolveAdditionalOptions,initialPostPurchaseResult,
+    interruptedPostPurchaseResult,setTimeout,clearTimeout,startAdsPowerProfile:async()=>({debugPort:1}),
+    stopAdsPowerProfile:async()=>{stopped++;}});
+  vm.runInContext(source,context);
+  context.connectChatGptPage=async()=>({command:async()=>{},close(){}});
+  context.readAdsPowerLoginState=async()=>assertLoginState({error:'not_signed_in'});
+  context.runPostPurchaseActions=async()=>assert.fail('未登录不应继续附加动作');
+  const [result]=await context.runAdditionalJob({row:{adsPowerSerialNumber:'fixture',__uiIndex:0},
+    options:['screenshot','invoice'],onEvent:event=>events.push(event)});
+  assert.equal(stopped,1);
+  assert.equal(result.additionalStatus,'failed');
+  assert.match(result.screenshotError,/ChatGPT 未登录/);
+  assert.match(result.invoiceError,/ChatGPT 未登录/);
+  assert.match(events.at(-1).message,/ChatGPT 未登录/);
 });

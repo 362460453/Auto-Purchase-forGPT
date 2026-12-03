@@ -16,7 +16,7 @@ function fixture(overrides={}){
  const events=[],starts=[],stops=[],controls=new Map();
  const c=vm.createContext({AsyncLocalStorage,AbortController,setTimeout,clearTimeout,resolveAdditionalOptions,completePostPurchase,initialPostPurchaseResult,interruptedPostPurchaseResult,
   startAdsPowerProfile:async({serialNumber})=>{starts.push(serialNumber);return{debugPort:1};},stopAdsPowerProfile:async({serialNumber})=>stops.push(serialNumber),...overrides});
- vm.runInContext(source,c);c.connectChatGptPage=async()=>({command:async()=>{},close(){}});c.openChatGptAndPreparePayment=()=>{throw Error('附加执行不得进入购买');};
+ vm.runInContext(source,c);c.readAdsPowerLoginState=async()=>({home:true});c.connectChatGptPage=async()=>({command:async()=>{},close(){}});c.openChatGptAndPreparePayment=()=>{throw Error('附加执行不得进入购买');};
  return{c,events,starts,stops,controls,common:{jobId:'fixture',onEvent:e=>events.push(e),registerRowControl:(index,stop)=>{controls.set(index,stop);return()=>controls.delete(index);}}};
 }
 test('截图+发票整批按并发补位，每行仅启动一次，无支付资料也可执行且不生成付款记录',async()=>{

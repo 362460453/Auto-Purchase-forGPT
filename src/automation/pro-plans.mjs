@@ -35,8 +35,7 @@ export function inspectPricingPage() {
   return text.includes('Upgrade your plan')
     || (text.includes('Frontier intelligence') && ['Buy now', 'Upgrade to Pro', 'Get started', 'Start now'].some(label => text.includes(label)))
     || text.includes('Claim free offer')
-    || text.includes('See all plans')
-    || /\bSee all\b/.test(text);
+    || /\bSee (?:all|plans?)\b/.test(text);
 }
 
 export function resolveProSelection({ rechargeType = 'ads', planAmount, multiplier } = {}) {
@@ -177,4 +176,100 @@ export function inspectCheckoutSubmitButton() {
     point: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
     viewport: { width: innerWidth, height: innerHeight },
     label: normalize(button.innerText || button.textContent || button.getAttribute('aria-label')) };
+}
+
+// 套餐页可以独立滚动。先识别已知提示框，再定位真实可命中的套餐链接及其滚动容器。
+export function inspectPricingNavigation(findPlans) {
+  if (location.origin !== 'https://chatgpt.com') return null;
+  const normalize = text => String(text || '').replace(/\s+/g, ' ').trim();
+  const controls = 'a[href],button,[role="button"],[role="link"]';
+  const label = node => normalize(node.innerText || node.getAttribute('aria-label'));
+  const visible = node => {
+    const rect = node.getBoundingClientRect(), style = getComputedStyle(node);
+    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+  };
+  const enabled = node => visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true';
+  const pointFor = (node, bounds) => {
+    const rect = node.getBoundingClientRect();
+    const left = Math.max(rect.left, bounds.left), right = Math.min(rect.right, bounds.right);
+    const top = Math.max(rect.top, bounds.top), bottom = Math.min(rect.bottom, bounds.bottom);
+    if (left >= right || top >= bottom) return null;
+    const x = (left + right) / 2;
+    const y = [0.5, 0.25, 0.75].map(fraction => top + fraction * (bottom - top))
+      .find(candidate => node.contains(document.elementFromPoint(x, candidate)));
+    return y === undefined ? null : {x, y};
+  };
+  const viewport = {left:0,top:0,right:innerWidth,bottom:innerHeight};
+  const dialogs = [...document.querySelectorAll('dialog,[role="dialog"],[role="alertdialog"]')].filter(visible);
+  const notice = dialogs.reverse().find(dialog =>
+    /\bMore relevant, personalized replies\b/i.test(normalize(dialog.innerText))
+    && [...dialog.querySelectorAll(controls)].some(node => /^Got it$/i.test(label(node))));
+  if (notice) {
+    const rect = notice.getBoundingClientRect();
+    const points = [
+      {x:(rect.left + rect.right)/2,y:rect.top/2},
+      {x:rect.left/2,y:(rect.top + rect.bottom)/2},
+      {x:(rect.right + innerWidth)/2,y:(rect.top + rect.bottom)/2},
+      {x:(rect.left + rect.right)/2,y:(rect.bottom + innerHeight)/2},
+    ];
+    // 点击空白遮罩时必须避开链接、按钮和表单。未知弹窗不自动关闭。
+    const outside = points.find(({x,y}) => {
+      if (x < 2 || y < 2 || x >= innerWidth-2 || y >= innerHeight-2) return false;
+      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) return false;
+      const hit = document.elementFromPoint(x,y);
+      return hit && !notice.contains(hit) && !hit.closest(controls + ',input,select,textarea,label');
+    });
+    const dismiss = [...notice.querySelectorAll(controls)].find(node => enabled(node) && /^Got it$/i.test(label(node)));
+    return {notice:true, outside, dismiss: dismiss && pointFor(dismiss,viewport)};
+  }
+  if (!findPlans || !(location.hash === '#pricing' || /^\/plans\/?$/.test(location.pathname))) return null;
+
+  const pricing = dialogs.find(dialog => /Upgrade your plan|Claim free offer|Frontier intelligence/i.test(dialog.innerText))
+    || document.querySelector('main') || document.body;
+  const links = [...pricing.querySelectorAll(controls)]
+    .filter(node => enabled(node) && /^See (?:all(?: plans?)?|plans?)$/i.test(label(node)))
+    .filter(node => {
+      const href = node.getAttribute('href');
+      return !href || /^https:\/\/chatgpt\.com(?:\/|$)/i.test(node.href);
+    });
+  let wheel;
+  for (const node of links) {
+    const bounds = {...viewport};
+    let scrollArea;
+    for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+      const style = getComputedStyle(parent);
+      if (!/^(auto|scroll|hidden|clip)$/.test(style.overflowY)) continue;
+      const rect = parent.getBoundingClientRect();
+      bounds.top = Math.max(bounds.top,rect.top);
+      bounds.bottom = Math.min(bounds.bottom,rect.bottom);
+      bounds.left = Math.max(bounds.left,rect.left);
+      bounds.right = Math.min(bounds.right,rect.right);
+      if (!scrollArea && /^(auto|scroll)$/.test(style.overflowY) && parent.scrollHeight > parent.clientHeight) scrollArea = parent;
+    }
+    const point = pointFor(node,bounds);
+    if (point) {
+      const destination = node.getAttribute('href') ? new URL(node.href) : null;
+      return {point, label:label(node), key:JSON.stringify([location.pathname, location.hash, label(node), destination?.pathname, destination?.hash])};
+    }
+    const rect = node.getBoundingClientRect();
+    if (wheel || bounds.top >= bounds.bottom) continue;
+    const center = rect.top + rect.height / 2;
+    const scrollTarget = scrollArea || document.scrollingElement;
+    const scrollPoint = pointFor(scrollArea || pricing, viewport);
+    if (!scrollTarget || !scrollPoint) continue;
+    const direction = center < (bounds.top + bounds.bottom) / 2 ? -1 : 1;
+    const remaining = direction < 0 ? scrollTarget.scrollTop
+      : scrollTarget.scrollHeight - scrollTarget.clientHeight - scrollTarget.scrollTop;
+    if (remaining < 1) continue;
+    const distance = Math.max(bounds.top - center, center - bounds.bottom, 0);
+    wheel = {...scrollPoint, deltaY:direction * Math.min(450, distance + 64, remaining)};
+  }
+  if (wheel) return {wheel};
+  if (links.length) return null; // 链接被遮挡时等它重新可点击，避免滚过目标。
+  // 有些版本由弹窗内部滚动，中心点落在不可滚动的标题/侧栏上时滚轮不会进入套餐列表。
+  const scrollArea = [pricing, ...pricing.querySelectorAll('div,section,main')].find(node =>
+    /^(auto|scroll)$/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight
+    && pointFor(node, viewport));
+  const point = pointFor(scrollArea || pricing, viewport);
+  return point ? {wheel:{...point,deltaY:620}} : null;
 }

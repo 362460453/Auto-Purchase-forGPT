@@ -72,6 +72,8 @@ async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), igno
   }};
   context.connectChatGptPage=async()=>page;
   context.fillLoginIfNeeded=async()=>{};
+  context.readAdsPowerLoginState=async()=>({ready:true,origin:'https://chatgpt.com'});
+  context.prepareAdsPricingPage=async()=>null;
   context.ensurePersonalPlanType=async()=>{};
   context.readHomeUpgradeEntry=async()=>({text:'Upgrade',region:'top-right'});
   context.clickAndConfirm=async(_page,text)=>{if(text==='See all plans')seeAllClicks++;else phase='pricing';};

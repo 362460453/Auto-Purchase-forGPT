@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
-import { resolveProSelection, inspectPersonalPlanType, inspectPricingPage, inspectProPricingCard, inspectProCheckout, inspectCheckoutSubmitButton } from '../src/automation/pro-plans.mjs';
+import { resolveProSelection, inspectPersonalPlanType, inspectPricingPage, inspectPricingNavigation, inspectProPricingCard, inspectProCheckout, inspectCheckoutSubmitButton } from '../src/automation/pro-plans.mjs';
 
 const upgradeSource = (await readFile(new URL('../src/automation/gpt-upgrade.mjs', import.meta.url), 'utf8'))
   .replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
@@ -20,9 +20,11 @@ test('See all plans 后 Pro 延迟 90 秒仍继续，未加载只在整行上限
     context.ensurePersonalPlanType = async () => {};
     context.readHomeUpgradeEntry = async () => ({text:'Upgrade', region:'top-right'});
     context.readPricingModalState = async () => true;
-    context.clickExactText = async (_page, text) => {
-      if (text === 'See all plans') {clicks++; clickedAt ??= clock;}
-    };
+    context.prepareAdsPricingPage = async (_page,_step,findPlans) => findPlans && clickedAt === undefined
+      ? {label:'See plan',point:{x:20,y:20},key:'plans-link'} : null;
+    context.readAdsPowerLoginState = async () => ({ready:true,origin:'https://chatgpt.com'});
+    context.clickExactText = async () => {};
+    context.mouseClick = async () => {clicks++; clickedAt ??= clock;};
     context.readProCard = async () => clickedAt !== undefined && clock - clickedAt >= delay ? {title:'Pro'} : null;
     context.selectProAmount = async () => {selected = true; throw Error('fixture-stop-before-purchase');};
     await assert.rejects(context.runWithTaskBudget(() => context.openChatGptAndPreparePayment({debugPort:1}, {}, 'Pro', {amount:'200'}, () => {}, () => {}, () => {}), () => clock < 600000, 600000),
@@ -333,6 +335,8 @@ test('购买入口必须先确认 Personal；未确认时不能寻找套餐或�
   context.connectChatGptPage=async()=>({command:async()=>({}),close(){}});
   context.evaluate=async()=>({origin:'https://chatgpt.com',pathname:'/',hash:'',ready:true});
   context.fillLoginIfNeeded=async()=>{};
+  context.readAdsPowerLoginState=async()=>({ready:true,origin:'https://chatgpt.com'});
+  context.prepareAdsPricingPage=async()=>null;
   context.readHomeUpgradeEntry=async()=>({text:'Upgrade',region:'top-right'});
   context.clickAndConfirm=async()=>{};
   context.ensurePersonalPlanType=async()=>{checks++;throw Error('personal-not-confirmed');};
@@ -340,4 +344,73 @@ test('购买入口必须先确认 Personal；未确认时不能寻找套餐或�
   context.fillStripeCard=async()=>{throw Error('must-not-fill-card');};
   await assert.rejects(context.openChatGptAndPreparePayment({debugPort:1},{},'Pro',{amount:'200'},()=>{},()=>{},()=>{}),/personal-not-confirmed/);
   assert.equal(checks,1);
+});
+
+function pricingNavigationFixture({noticeText='', linkTop=735, linkLabel='See plan', scrollTop=0, coverLink=false}={}) {
+  const rect=(left,top,width,height)=>({left,top,width,height,right:left+width,bottom:top+height});
+  const node=(text,box,attrs={})=>({innerText:text,getAttribute:name=>attrs[name]??null,
+    getBoundingClientRect:()=>box,querySelectorAll:()=>[],contains(hit){return hit===this;},closest:()=>null});
+  const pricing=node('Upgrade your plan',rect(0,0,1000,700));
+  const scrolling=node('',rect(100,70,800,600));
+  Object.assign(scrolling,{scrollHeight:1300,clientHeight:600,scrollTop,parentElement:pricing});
+  scrolling.contains=hit=>[scrolling,link].includes(hit);
+  const link=node(linkLabel,rect(420,linkTop,160,36),{href:'/plans'});
+  Object.assign(link,{parentElement:scrolling,href:'https://chatgpt.com/plans'});
+  pricing.querySelectorAll=selector=>selector.startsWith('a[')?[link]:[scrolling];
+  pricing.contains=hit=>[pricing,scrolling,link].includes(hit);
+  const notice=node(noticeText,rect(280,140,440,410));
+  const gotIt=node('Got it',rect(530,460,120,40));
+  notice.querySelectorAll=()=>[gotIt];
+  notice.contains=hit=>[notice,gotIt].includes(hit);
+  const backdrop=node('',rect(0,0,1000,720));
+  const within=(el,x,y)=>{const r=el.getBoundingClientRect();return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom;};
+  const location={origin:'https://chatgpt.com',pathname:'/',hash:'#pricing'};
+  return {URL,location,innerWidth:1000,innerHeight:720,getComputedStyle:el=>({overflowY:el===scrolling?'auto':'visible'}),
+    document:{querySelectorAll:()=>noticeText?[pricing,notice]:[pricing],querySelector:()=>pricing,body:pricing,
+      elementFromPoint(x,y){
+        if(noticeText)return within(gotIt,x,y)?gotIt:within(notice,x,y)?notice:backdrop;
+        if(within(scrolling,x,y))return within(link,x,y)?(coverLink?backdrop:link):scrolling;
+        return pricing;
+      },
+    },
+  };
+}
+
+const inspectNavigation=fixture=>vm.runInNewContext(`(${inspectPricingNavigation})(true)`,pricingNavigationFixture(fixture));
+
+test('已知记忆提示定位框外空白，普通弹窗不被当作可自动关闭的提示',()=>{
+  const notice=inspectNavigation({noticeText:'More relevant, personalized replies Settings Got it'});
+  assert.ok(notice.notice);
+  assert.ok(notice.outside.y<140);
+  assert.ok(notice.dismiss.y>460);
+  assert.equal(inspectNavigation({noticeText:'Verify you are human Got it'})?.notice,undefined);
+});
+
+test('See plan 按滚动容器判定，滚到底且可命中才返回点击点，排除帮助链接',()=>{
+  const hidden=inspectNavigation({linkTop:800});
+  assert.ok(hidden.wheel.deltaY>0 && hidden.wheel.y<670);
+  const visible=inspectNavigation({linkTop:636,scrollTop:700});
+  assert.equal(visible.label,'See plan');
+  assert.ok(visible.point.y>=636 && visible.point.y<670);
+  assert.equal(inspectNavigation({linkTop:636,scrollTop:700,coverLink:true}),null);
+  assert.equal(inspectNavigation({linkTop:636,linkLabel:'See billing help'})?.point,undefined);
+});
+
+test('记忆提示先点空白，确认消失后才允许点击 See plan',async()=>{
+  let clock=0, noticeOpen=true, cardShown=false;
+  const clicks=[];
+  const context=vm.createContext({AsyncLocalStorage,AbortController,inspectPricingNavigation,Date:{now:()=>clock},
+    setTimeout:(fn,ms)=>{clock+=ms;fn();}});
+  vm.runInContext(upgradeSource,context);
+  context.readAdsPowerLoginState=async()=>({ready:true});
+  context.evaluate=async(_page,expression)=>vm.runInNewContext(expression,pricingNavigationFixture({
+    noticeText:noticeOpen?'More relevant, personalized replies Settings Got it':'',linkTop:630,scrollTop:700,
+  }));
+  context.mouseClick=async(_page,point)=>{
+    if(noticeOpen){assert.ok(point.y<140);noticeOpen=false;clicks.push('outside');}
+    else{assert.ok(point.y>=630&&point.y<670);cardShown=true;clicks.push('see-plan');}
+  };
+  context.readProCard=async()=>cardShown?{title:'ChatGPT Pro'}:null;
+  await context.openAllAdsPlans({},'200',findPlans=>context.prepareAdsPricingPage({},()=>{},findPlans),()=>{});
+  assert.deepEqual(clicks,['outside','see-plan']);
 });
