@@ -1,4 +1,4 @@
-import { loadRecentHistory, scheduleHistoryRefresh, rememberHistoryEmails } from './task-history.js';
+import { loadRecentHistory, scheduleHistoryRefresh, rememberHistoryRows } from './task-history.js';
 import { twoFactorStatusText, cpaStatusText, invoiceStatusText } from './task-export.js';
 import { buildResultsExcel } from './task-excel.js';
 
@@ -153,10 +153,13 @@ function retryIndexes() {
   return indexes.filter(index=>canRetryRow(index));
 }
 
+function isRowRunning(state) {
+  return Boolean(state?.purchaseRunning || state?.additionalRunning);
+}
 function canStopRow(index) {
   const state = rowStates[index];
   return Boolean(jobRunning && activeResultAccess && state?.jobId === activeResultAccess.jobId
-    && (state.status === '执行中' || state.additionalRunning) && !state.rowStopRequested);
+    && isRowRunning(state) && !state.rowStopRequested);
 }
 async function stopRow(index) {
   if (!Number.isInteger(index) || !canStopRow(index)) return;
@@ -225,7 +228,7 @@ function renderRows() {
     const reasonAttr = reason ? ` class="reason-cell" data-reason="${escapeHtml(reason)}" title="单击放大"` : '';
     const retryDisabled = canRetryRow(index) ? '' : ' disabled';
     const continueDisabled = canContinueFromRow(index) ? '' : ' disabled';
-    const stopButton = state.status === '执行中' || state.additionalRunning
+    const stopButton = isRowRunning(state)
       ? `<button type="button" class="row-stop" data-stop-index="${index}" title="结束本行等待并关闭浏览器，后续排队任务继续；不能撤销已提交的支付"${canStopRow(index) ? '' : ' disabled'}>${state.rowStopRequested ? '终止中…' : '终止本行'}</button>` : '';
     const screenshot = state.screenshotUrl
       ? `<button type="button" class="row-shot" data-screenshot="${escapeHtml(state.screenshotUrl)}" title="单击放大"><img src="${escapeHtml(state.screenshotUrl)}" alt="Billing 截图"></button>`
@@ -234,7 +237,8 @@ function renderRows() {
     const additionalButtons = rechargeType === 'ads' ? Object.entries(additionalLabels).map(([option, label]) =>
       `<button type="button" class="row-additional" data-additional="${option}" data-row-index="${index}" title="单独执行${label}，保留付款结果"${canRunAdditional(index) ? '' : ' disabled'}>${state.additionalRunning === option ? `${label}中…` : label}</button>`).join('') : '';
     const passwordCell = rechargeType === 'google-incognito' ? `<td>${escapeHtml(row.password)}</td>` : '';
-    return `<tr><td>${escapeHtml(row.adsPowerSerialNumber)}</td><td>${escapeHtml(row.email)}</td>${passwordCell}<td>${escapeHtml(row.cardNumber)}</td><td>${escapeHtml(row.expires_at)}</td><td>${escapeHtml(row.cvv)}</td><td title="${escapeHtml(billingAddressText(row))}">${escapeHtml(billingAddressText(row))}</td><td>${escapeHtml(state.rowStopRequested ? '终止中…' : state.status || '待执行')}</td><td>${escapeHtml(twoFactorStatusText(state))}</td><td>${escapeHtml(cpaStatusText(state))}</td><td>${escapeHtml(invoiceStatusText(state))}${state.invoiceFileName ? `<button type="button" class="secondary" data-save-invoice="${index}">保存发票</button>` : ''}</td><td${reasonAttr}>${escapeHtml(reason)}</td><td class="row-actions"><button type="button" class="row-retry" title="按当前执行选项重试本行" data-retry-index="${index}"${retryDisabled}>重试</button><button type="button" class="row-continue" data-continue-index="${index}" title="从本行往下执行所选任务"${continueDisabled}>从本行继续</button>${stopButton}${additionalButtons}</td><td><button type="button" class="row-copy" data-copy-screenshot="${escapeHtml(state.screenshotUrl || '')}"${copyDisabled}>复制</button></td><td>${screenshot}</td></tr>`;
+    const status = state.rowStopRequested && !state.paymentConfirmed ? '终止中…' : state.status || '待执行';
+    return `<tr><td>${escapeHtml(row.adsPowerSerialNumber)}</td><td>${escapeHtml(row.email)}</td>${passwordCell}<td>${escapeHtml(row.cardNumber)}</td><td>${escapeHtml(row.expires_at)}</td><td>${escapeHtml(row.cvv)}</td><td title="${escapeHtml(billingAddressText(row))}">${escapeHtml(billingAddressText(row))}</td><td>${escapeHtml(status)}</td><td>${escapeHtml(twoFactorStatusText(state))}</td><td>${escapeHtml(cpaStatusText(state))}</td><td>${escapeHtml(invoiceStatusText(state))}${state.invoiceFileName ? `<button type="button" class="secondary" data-save-invoice="${index}">保存发票</button>` : ''}</td><td${reasonAttr}>${escapeHtml(reason)}</td><td class="row-actions"><button type="button" class="row-retry" title="按当前执行选项重试本行" data-retry-index="${index}"${retryDisabled}>重试</button><button type="button" class="row-continue" data-continue-index="${index}" title="从本行往下执行所选任务"${continueDisabled}>从本行继续</button>${stopButton}${additionalButtons}</td><td><button type="button" class="row-copy" data-copy-screenshot="${escapeHtml(state.screenshotUrl || '')}"${copyDisabled}>复制</button></td><td>${screenshot}</td></tr>`;
   }).join('');
   $('#export-results').disabled = rows.length === 0 || exportRunning;
   $('#export-results').textContent = exportRunning ? '正在导出…' : '导出 Excel';
@@ -365,7 +369,7 @@ function mergeAdditionalResult(previous,payload,options,jobId) {
 const events = new EventSource('/api/events');
 events.onmessage = (event) => {
   const payload = JSON.parse(event.data);
-  if (['job_started','row_cancelled','row_failed','row_succeeded','additional_finished','job_finished','job_failed'].includes(payload.type)) scheduleHistoryRefresh();
+  if (['job_started','row_payment_confirmed','row_cancelled','row_failed','row_succeeded','additional_finished','job_finished','job_failed'].includes(payload.type)) scheduleHistoryRefresh();
   if (activeResultAccess && payload.jobId && payload.jobId !== activeResultAccess.jobId) return;
   $('#activity').textContent = payload.message || (payload.type === 'job_finished' ? '本批任务已结束' : '');
   if (payload.type === 'job_stop_requested') { stopRequested = true; renderRows(); }
@@ -373,6 +377,7 @@ events.onmessage = (event) => {
     jobRunning = false; stopRequested = false;
     for (const state of rowStates) {
       state.rowStopRequested = false;
+      state.purchaseRunning = false;
       if (state.additionalRunning) {
         for(const option of state.additionalRunning.split(',')){
           const prefix=option==='2fa'?'twoFactor':option;
@@ -388,11 +393,19 @@ events.onmessage = (event) => {
   if (Number.isInteger(payload.index) && rowStates[payload.index]) {
     const previous = rowStates[payload.index];
     if (payload.type === 'row_stop_requested') previous.rowStopRequested = true;
-    if (['row_succeeded', 'row_failed', 'row_cancelled', 'additional_finished'].includes(payload.type)) previous.rowStopRequested = false;
+    if (['row_succeeded', 'row_failed', 'row_cancelled', 'additional_finished'].includes(payload.type)) {
+      previous.rowStopRequested = false;
+      previous.purchaseRunning = false;
+    }
     if (payload.type === 'row_payment_confirmed') {
+      // 主任务在确认扣款时完成，所选附加项仍可继续运行或从本行终止。
       previous.paymentConfirmed = true;
       previous.paymentReviewRequired = false;
       previous.subscriptionType = payload.subscriptionType || previous.subscriptionType;
+      previous.status = '已完成';
+      previous.reason = '';
+      previous.completedAt = payload.timestamp;
+      failedIndexes = failedIndexes.filter(index => index !== payload.index);
     }
     if (['additional_started', 'additional_progress', 'additional_finished'].includes(payload.type)) {
       const options=payload.additionalOptions || (payload.option?[payload.option]:previous.additionalOptions||[]);
@@ -402,17 +415,17 @@ events.onmessage = (event) => {
       rowStates[payload.index]={...mergeAdditionalResult(previous,payload,options,payload.jobId),jobId:payload.jobId,
         paymentConfirmed:paid,executionMode:'additional',additionalOptions:options,reason:'',
         additionalStatus:finished?(payload.additionalStatus||(failed?'failed':'completed')):'running',
-        status:previous.paymentReviewRequired?'待核实':!finished?'执行中':paid?'已完成':payload.additionalStatus==='cancelled'?'已取消':failed?'附加异常':'已完成',
+        status:paid?'已完成':previous.paymentReviewRequired?'待核实':!finished?'执行中':payload.additionalStatus==='cancelled'?'已取消':failed?'附加异常':'已完成',
         subscriptionType:paid||previous.paymentReviewRequired?previous.subscriptionType:'',
-        additionalRunning:finished?'':options.join(','),completedAt:finished?payload.timestamp:''};
+        additionalRunning:finished?'':options.join(','),completedAt:paid?previous.completedAt:finished?payload.timestamp:''};
     }
     // 保留每行本次执行的套餐快照，后续修改全局规格不能改写已完成账号的导出结果。
     if (payload.type === 'row_started' || payload.type === 'browser_started') {
-      rowStates[payload.index] = {...previous, jobId:payload.jobId, status:'执行中',executionMode:'purchase',reason:'',completedAt:'',
+      rowStates[payload.index] = {...previous, jobId:payload.jobId, status:'执行中',purchaseRunning:true,executionMode:'purchase',reason:'',completedAt:'',
         subscriptionType:payload.subscriptionType || previous.subscriptionType,
         additionalOptions:payload.additionalOptions || previous.additionalOptions};
     }
-    if (payload.type === 'row_failed') {
+    if (payload.type === 'row_failed' && !previous.paymentConfirmed) {
       rowStates[payload.index] = {...previous, status:'失败', reason:payload.message || '未知异常', completedAt:payload.timestamp};
       failedIndexes = [...new Set([...failedIndexes, payload.index])];
     }
@@ -420,12 +433,12 @@ events.onmessage = (event) => {
       rowStates[payload.index]=mergeAdditionalResult(previous,payload,previous.additionalOptions||[],payload.jobId);
     }
     if (payload.type === 'row_succeeded') {
-      rowStates[payload.index]={...mergeAdditionalResult(previous,payload,previous.additionalOptions||[],payload.jobId),paymentConfirmed:true,paymentReviewRequired:false,status:'已完成',reason:'',completedAt:payload.timestamp};
+      rowStates[payload.index]={...mergeAdditionalResult(previous,payload,previous.additionalOptions||[],payload.jobId),paymentConfirmed:true,paymentReviewRequired:false,status:'已完成',reason:'',completedAt:previous.completedAt||payload.timestamp};
       failedIndexes = failedIndexes.filter((index) => index !== payload.index);
     }
-    if (payload.type === 'row_cancelled') {
+    if (payload.type === 'row_cancelled' && !previous.paymentConfirmed) {
       const review=payload.purchase===false?previous.paymentReviewRequired:Boolean(payload.paymentReviewRequired);
-      rowStates[payload.index]={...previous,paymentReviewRequired:review,status:review?'待核实':payload.purchase===false&&previous.paymentConfirmed?'已完成':'已取消',reason:payload.message||'排队任务已终止，未开始执行',completedAt:payload.timestamp};
+      rowStates[payload.index]={...previous,paymentReviewRequired:review,status:review?'待核实':'已取消',reason:payload.message||'排队任务已终止，未开始执行',completedAt:payload.timestamp};
       failedIndexes = failedIndexes.filter((index) => index !== payload.index);
     }
     if (payload.type === 'payment_confirmation_required') {
@@ -623,7 +636,7 @@ async function startAdditional(index, option) {
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || '附加任务启动失败');
     activeResultAccess = {jobId:body.jobId, resultToken:body.resultToken};
-    rememberHistoryEmails(body.jobId, [{__uiIndex:index,email:row.email}]);
+    rememberHistoryRows(body.jobId, [{...row,__uiIndex:index}]);
     resultAccesses.push(activeResultAccess);
     rowStates[index].jobId = body.jobId;
     void refreshPrivateResults().catch(error => { $('#activity').textContent = error.message; });
@@ -648,7 +661,12 @@ async function startJob(taskRows) {
   const subscriptionType=purchase?selectedSubscriptionType():'';
   taskRows=taskRows.map((row,index)=>({...row,__uiIndex:row.__uiIndex??index})).filter(row=>canRetryRow(row.__uiIndex));
   if(!taskRows.length)return;
-  for(const row of taskRows){const previous=rowStates[row.__uiIndex]||{};rowStates[row.__uiIndex]={...previous,status:'待执行',completedAt:'',executionMode:purchase?'purchase':'additional',additionalOptions,subscriptionType:purchase?subscriptionType:(previous.paymentConfirmed||previous.paymentReviewRequired?previous.subscriptionType:'')};}
+  for (const row of taskRows) {
+    const previous = rowStates[row.__uiIndex] || {};
+    rowStates[row.__uiIndex] = {...previous, status:previous.paymentConfirmed?'已完成':'待执行',
+      completedAt:previous.paymentConfirmed?previous.completedAt:'', executionMode:purchase?'purchase':'additional',
+      additionalOptions, subscriptionType:purchase?subscriptionType:(previous.paymentConfirmed||previous.paymentReviewRequired?previous.subscriptionType:'')};
+  }
   // 只执行附加功能时不传卡资料或 Billing 地址，后台也再次剔除；不把所选充值金额当成已订阅套餐。
   const purchaseRows = rechargeType==='ads'&&!additionalOptions.includes('2fa')
     ? taskRows.map(({mailAccess:_ignored,...row})=>row) : taskRows;
@@ -666,7 +684,7 @@ async function startJob(taskRows) {
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || '任务启动失败');
     activeResultAccess = {jobId:body.jobId, resultToken:body.resultToken};
-    rememberHistoryEmails(body.jobId, taskRows);
+    rememberHistoryRows(body.jobId, taskRows);
     resultAccesses.push(activeResultAccess);
     for (const row of taskRows) rowStates[row.__uiIndex] = {...rowStates[row.__uiIndex], jobId:body.jobId};
     void refreshPrivateResults().catch(error => { $('#activity').textContent = error.message; });

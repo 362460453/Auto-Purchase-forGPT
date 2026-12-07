@@ -1,10 +1,13 @@
-const storageKey = id => 'task-history-emails:' + id;
+const storageKey = id => 'task-history-rows:' + id;
 
-// 只在发起任务的浏览器保存邮箱和原行号，独立重试有自己的批次。
-export function rememberHistoryEmails(id, rows) {
+// 按批次和原行号只在发起任务的浏览器保存邮箱与卡号，重试不会改写旧批次。
+export function rememberHistoryRows(id, rows) {
   try {
-    const emails = Object.fromEntries(rows.map((row,i) => [row.__uiIndex ?? i, String(row.email || '')]));
-    localStorage.setItem(storageKey(id), JSON.stringify(emails));
+    const records = Object.fromEntries(rows.map((row, index) => [row.__uiIndex ?? index, {
+      email:String(row.email ?? ''),
+      cardNumber:String(row.cardNumber ?? ''),
+    }]));
+    localStorage.setItem(storageKey(id), JSON.stringify(records));
   } catch { /* 本地空间不足时仍可按 Profile 查看历史。 */ }
 }
 
@@ -61,13 +64,19 @@ export async function loadHistoryDetail(id) {
     const response = await fetch('/api/history/' + encodeURIComponent(id), {cache:'no-store'});
     if (!response.ok) throw Error(response.status === 404 ? '找不到该批次' : '读取任务记录失败');
     const batch = await response.json();
-    let emails = {};
-    try { emails = JSON.parse(localStorage.getItem(storageKey(id))) || {}; } catch {}
+    let records = {}, legacyEmails = {};
+    try {
+      const saved = localStorage.getItem(storageKey(id));
+      if (saved) records = JSON.parse(saved) || {};
+      else legacyEmails = JSON.parse(localStorage.getItem('task-history-emails:' + id)) || {};
+    } catch { /* 浏览器记录不可读时仍展示服务端任务结果。 */ }
     heading.textContent = batch.title + ' · ' + time(batch.started);
     summary.textContent = [batch.status, counts(batch), '批次 ' + batch.id].join('　');
     body.replaceChildren(...batch.rows.map(row => {
       const tr = document.createElement('tr');
-      for (const text of [row.index + 1,row.serial || '—',emails[row.index] || '—',row.status,row.detail || '—',row.finished ? time(row.finished) : '—']) {
+      const {email, cardNumber} = records[row.index] || {};
+      for (const text of [row.index + 1, row.serial || '—', email || legacyEmails[row.index] || '—', cardNumber || '—',
+        row.status, row.detail || '—', row.finished ? time(row.finished) : '—']) {
         tr.append(element('td', text));
       }
       return tr;

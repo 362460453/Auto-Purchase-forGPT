@@ -13,10 +13,11 @@ async function reopen(blob) {
   return workbook;
 }
 
-test('实际 XLSX 往返保留文本、套餐快照、CPA/Key，并将两张原始 PNG 锚定对应行', async () => {
+test('实际 XLSX 往返保留文本、卡号、套餐快照、CPA/Key，并将两张原始 PNG 锚定对应行', async () => {
   const json = JSON.stringify({access_token:'fixture-access',nested:{text:'引号"\n换行'}});
   const rows = [
-    {email:'first@example.invalid',password:'=not-a-formula',adsPowerSerialNumber:'000123',cardNumber:'DO-NOT-EXPORT',billingAddressLine1:'DO-NOT-EXPORT'},
+    {email:'first@example.invalid',password:'=not-a-formula',adsPowerSerialNumber:'000123',cardNumber:'0001234567890123456',
+      expires_at:'DO-NOT-EXPORT-EXPIRY',cvv:'DO-NOT-EXPORT-CVV',billingAddressLine1:'DO-NOT-EXPORT-ADDRESS'},
     {email:'second@example.invalid',password:'a,"b\nc'},
     {email:'third@example.invalid'},
   ];
@@ -33,9 +34,13 @@ test('实际 XLSX 往返保留文本、套餐快照、CPA/Key，并将两张原�
   const workbook = await reopen(result.blob);
   const sheet = workbook.getWorksheet('任务结果');
   assert.equal(sheet.rowCount, 4);
-  assert.equal(sheet.columnCount, 14);
+  assert.equal(sheet.columnCount, 15);
   assert.deepEqual(sheet.getRow(1).values.slice(1,6), ['邮箱','密码','订阅类型','cpa','2fa']);
-  assert.equal(sheet.getCell('N1').value, 'Billing 截图');
+  assert.equal(sheet.getCell('N1').value, '卡号');
+  assert.equal(sheet.getCell('O1').value, 'Billing 截图');
+  assert.equal(sheet.getCell('N2').value, '0001234567890123456');
+  assert.equal(sheet.getCell('N2').type, ExcelJS.ValueType.String);
+  assert.equal(sheet.getCell('N3').value, '');
   assert.equal(sheet.getCell('B2').value, '=not-a-formula');
   assert.equal(sheet.getCell('B2').type, ExcelJS.ValueType.String);
   assert.equal(sheet.getCell('F2').value, '000123');
@@ -49,13 +54,13 @@ test('实际 XLSX 往返保留文本、套餐快照、CPA/Key，并将两张原�
   assert.equal(sheet.views[0].ySplit, 1);
   const images = sheet.getImages();
   assert.deepEqual(images.map(image=>image.range.tl.nativeRow), [1,3]);
-  assert.ok(images.every(image=>image.range.tl.nativeCol === 13));
+  assert.ok(images.every(image=>image.range.tl.nativeCol === 14));
   for (const image of images) {
     assert.deepEqual(new Uint8Array(workbook.getImage(image.imageId).buffer), bytes);
     assert.ok(image.range.ext.width <= 220 && image.range.ext.height <= 120);
   }
   assert.ok(sheet.getRow(2).height <= 96);
-  assert.equal(sheet.getColumn(14).width, 34);
+  assert.equal(sheet.getColumn(15).width, 34);
   assert.equal(sheet.getRow(3).height, 32);
 });
 
@@ -71,11 +76,11 @@ test('部分截图失效仍导出其他图片与秘密结果，缺失标注仅�
   const sheet = workbook.worksheets[0];
   assert.equal(result.imageCount, 1);
   assert.deepEqual(result.missingImages, [1]);
-  assert.match(sheet.getCell('N2').value, /图片读取失败/);
+  assert.match(sheet.getCell('O2').value, /图片读取失败/);
   assert.match(sheet.getCell('I2').value, /图片不可用/);
   assert.equal(sheet.getCell('D2').value, 'fixture-cpa');
   assert.equal(sheet.getCell('E2').value, 'fixture-key');
-  assert.equal(sheet.getCell('N4').value, '尚未取得截图');
+  assert.equal(sheet.getCell('O4').value, '尚未取得截图');
   assert.ok(!JSON.stringify(sheet.getSheetValues()).includes('MUST-NOT-LEAK'));
   assert.equal(JSON.stringify(states), before);
 });
@@ -84,7 +89,7 @@ test('无截图仍生成完整 Excel；超过单元格限制不会悄悄截断 C
   const result = await buildResultsExcel([{email:'fixture@example.invalid'}], [{}], '', {ExcelJS});
   const workbook = await reopen(result.blob);
   assert.equal(workbook.worksheets[0].getImages().length, 0);
-  assert.equal(workbook.worksheets[0].getCell('N2').value, '无截图');
+  assert.equal(workbook.worksheets[0].getCell('O2').value, '无截图');
   await assert.rejects(buildResultsExcel([{}], [{cpaJson:'PRIVATE'.repeat(6000)}], '', {ExcelJS}), error=>{
     assert.match(error.exportMessage, /第 1 条.*cpa.*长度限制/);
     assert.ok(!error.message.includes('PRIVATE'));

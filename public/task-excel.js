@@ -31,6 +31,7 @@ export async function buildResultsWorkbook(rows, states, pendingSubscriptionType
 } = {}) {
   const records = buildResultsRows(rows, states, pendingSubscriptionType);
   records[0].push('Billing 截图');
+  const imageColumn = records[0].length;
   records.slice(1).forEach(record => record.push(''));
   // Excel 单元格最多 32767 字符；绝不静默截断 CPA 或 Key，错误只含行号和列名。
   for (let row = 1; row < records.length; row++) {
@@ -40,10 +41,10 @@ export async function buildResultsWorkbook(rows, states, pendingSubscriptionType
   }
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet('任务结果', {views:[{state:'frozen', xSplit:1, ySplit:1}]});
-  const widths = [34,22,23,36,30,18,16,44,26,28,32,32,28,34];
+  const widths = [34,22,23,36,30,18,16,44,26,28,32,32,28,24,34];
   sheet.columns = widths.map(width => ({width}));
   sheet.addRows(records);
-  sheet.autoFilter = {from:{row:1,column:1}, to:{row:records.length,column:14}};
+  sheet.autoFilter = {from:{row:1,column:1}, to:{row:records.length,column:imageColumn}};
   sheet.eachRow((row, index) => {
     row.height = index === 1 ? 30 : 32;
     row.eachCell({includeEmpty:true}, cell => {
@@ -60,7 +61,7 @@ export async function buildResultsWorkbook(rows, states, pendingSubscriptionType
     const state = states[index] || {};
     const row = sheet.getRow(index + 2);
     if (!state.screenshotUrl) {
-      row.getCell(14).value = state.screenshotError ? '截图失败' : state.additionalOptions?.includes('screenshot') ? '尚未取得截图' : '无截图';
+      row.getCell(imageColumn).value = state.screenshotError ? '截图失败' : state.additionalOptions?.includes('screenshot') ? '尚未取得截图' : '无截图';
       continue;
     }
     try {
@@ -70,12 +71,12 @@ export async function buildResultsWorkbook(rows, states, pendingSubscriptionType
       const displayWidth = width * scale, displayHeight = height * scale;
       row.height = Math.max(32, (displayHeight + 8) * 0.75);
       const imageId = workbook.addImage({buffer:bytes,extension:'png'});
-      sheet.addImage(imageId, {tl:{col:13.01,row:index + 1.02},ext:{width:displayWidth,height:displayHeight},editAs:'oneCell'});
+      sheet.addImage(imageId, {tl:{col:imageColumn - 1 + 0.01,row:index + 1.02},ext:{width:displayWidth,height:displayHeight},editAs:'oneCell'});
       imageCount++;
     } catch {
       missingImages.push(index + 1);
       row.getCell(9).value = '已截图；导出时图片不可用';
-      row.getCell(14).value = '图片读取失败或已清理，请重新截图后导出';
+      row.getCell(imageColumn).value = '图片读取失败或已清理，请重新截图后导出';
     }
   }
   return {workbook, imageCount, missingImages};

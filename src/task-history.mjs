@@ -1,3 +1,25 @@
+const historyLabels = {
+  'screenshot':'截图',
+  'download invoice':'下载发票',
+  'open invoice':'打开发票',
+  'invoice':'发票',
+  'cpa':'授权导出',
+  '2fa':'两步验证',
+  'transaction history':'交易记录',
+  'billing email':'账单邮箱',
+  'billing':'账单',
+  'security and login':'安全与登录',
+  'authenticator app':'验证器应用',
+  'settings':'设置',
+  'zoom':'缩放',
+};
+const historyLabelPattern = new RegExp(String.raw`\b(?:${Object.keys(historyLabels).join('|')})\b`, 'gi');
+
+// 旧日志和实时事件共用历史展示文案；保留原事件供状态判断和排查。
+function localizeHistoryText(text) {
+  return text.replace(historyLabelPattern, label => historyLabels[label.toLowerCase()]);
+}
+
 // 历史按批次和原始行号归并；热重启后，缺少终态的旧任务只能标为结果未确认。
 export function createTaskHistory(events = []) {
   const batches = new Map();
@@ -15,7 +37,7 @@ export function createTaskHistory(events = []) {
     const message = event.message || '';
     if (event.type === 'job_started') {
       batch.started = event.timestamp;
-      batch.title = event.historyTitle || message.split('已启动')[0] || '任务';
+      batch.title = localizeHistoryText(event.historyTitle || message.split('已启动')[0] || '任务');
       batch.expected = Number(message.match(/已启动：\s*(\d+) 条/)?.[1] || 0);
       for (const item of event.historyRows || []) rowFor(item.index).serial = item.serial;
     }
@@ -28,12 +50,13 @@ export function createTaskHistory(events = []) {
     if (!Number.isInteger(index) || index < 0) return;
     const row = rowFor(index);
     row.serial ||= event.serialNumber || prefix?.[2] || '';
-    // 最后一个步骤供中断诊断；迟到的普通步骤不能覆盖已经确认的结果。
-    if (row.finished) return;
-    row.detail = message.slice(prefix?.[0].length || 0) || row.detail;
+    // 扣款确认后，最终事件只补充附加项结果，普通步骤不能覆盖主任务结果。
+    if (row.finished && event.type !== 'row_succeeded') return;
+    row.detail = localizeHistoryText(message.slice(prefix?.[0].length || 0)) || row.detail;
     row.status = '执行中';
     switch (event.type) {
-      case 'row_succeeded': row.status = /未完成|中断|终止剩余/.test(message) ? '已付款·附加异常' : '已完成'; break;
+      case 'row_payment_confirmed':
+      case 'row_succeeded': row.status = '已完成'; break;
       case 'row_cancelled': row.status = event.paymentReviewRequired ? '付款待核实' : '已取消'; break;
       case 'row_failed': row.status = '失败'; break;
       case 'additional_finished':
@@ -42,7 +65,7 @@ export function createTaskHistory(events = []) {
         break;
       default: return;
     }
-    row.finished = event.timestamp;
+    row.finished ||= event.timestamp;
   }
   function describe(batch, active, includeRows) {
     const rows = [...batch.rows.values()].sort((a,b) => a.index - b.index)
@@ -50,10 +73,10 @@ export function createTaskHistory(events = []) {
     const count = status => rows.filter(row => row.status === status).length;
     const total = Math.max(rows.length, batch.expected);
     const completed = count('已完成'), cancelled = count('已取消'), failed = count('失败');
-    const exceptions = count('已付款·附加异常') + count('付款待核实');
+    const exceptions = count('付款待核实');
     const unknown = active ? 0 : total - completed - cancelled - failed - exceptions;
     const status = active ? '执行中' : batch.failed || failed || exceptions ? '有异常'
-      : !batch.ended || unknown ? '结果未确认' : cancelled ? '含取消' : '已完成';
+      : unknown || (!batch.ended && total === 0) ? '结果未确认' : cancelled ? '含取消' : '已完成';
     return {id:batch.id, started:batch.started, ended:batch.ended, title:batch.title, status, total,
       completed, failed, cancelled, exceptions, unknown, ...(includeRows ? {rows} : {})};
   }

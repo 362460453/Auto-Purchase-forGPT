@@ -29,7 +29,7 @@ function uiFixture() {
     localStorage:{getItem:() => null, setItem:() => {throw Error('不应写入设置');}},
     document:{querySelector:element, querySelectorAll:selector => selector === 'input[name="additionalOptions"]:checked' ? options : [],
       addEventListener(){}, createElement:() => ({textContent:'', click(){downloadedName=this.download;}})},
-    EventSource:class {}, loadRecentHistory(){}, scheduleHistoryRefresh(){}, rememberHistoryEmails(){},
+    EventSource:class {}, loadRecentHistory(){}, scheduleHistoryRefresh(){}, rememberHistoryRows(){},
     fetch:async (url, init) => {
       if (url === '/api/logs') return {ok:true, json:async () => []};
       if (url === '/api/jobs') return {ok:true, json:async () => ({jobId:'fixture-job', resultToken:'fixture-token'})};
@@ -41,15 +41,16 @@ function uiFixture() {
   return {context, elements, reads, handlers, download:() => downloaded, downloadName:()=>downloadedName};
 }
 
-test('导出按钮补取私有 Key 后下载真正的 xlsx，并恢复按钮可用状态', async () => {
+test('导出按钮补取私有 Key 后下载包含原始卡号的 xlsx，并恢复按钮可用状态', async () => {
   const {context, handlers, download, downloadName, elements} = uiFixture();
-  vm.runInContext("rows=[{email:'fixture@example.invalid',adsPowerSerialNumber:'00001'}];rowStates.push({jobId:'one',twoFactorKeyAvailable:true,twoFactorStatus:'completed'});resultAccesses=[{jobId:'one',resultToken:'fixture'}]",context);
+  vm.runInContext("rows=[{email:'fixture@example.invalid',adsPowerSerialNumber:'00001',cardNumber:'0001234567890123456'}];rowStates.push({jobId:'one',twoFactorKeyAvailable:true,twoFactorStatus:'completed'});resultAccesses=[{jobId:'one',resultToken:'fixture'}]",context);
   await handlers.get('#export-results:click')();
   assert.match(downloadName(), /^gpt-results-.*\.xlsx$/);
   const workbook = new globalThis.ExcelJS.Workbook();
   await workbook.xlsx.load(await download().arrayBuffer());
   assert.equal(workbook.worksheets[0].getCell('E2').value, 'JBSWY3DPEHPK3PXP');
   assert.equal(workbook.worksheets[0].getCell('F2').value, '00001');
+  assert.equal(workbook.worksheets[0].getCell('N2').value, '0001234567890123456');
   assert.equal(elements.get('#export-results').disabled, false);
   assert.match(elements.get('#activity').textContent, /1 条任务和 0 张截图/);
 });
@@ -203,12 +204,14 @@ test('前端补取 CPA 保留已有 Key，结果不进入 DOM 日志且可离线
 test('独立 CPA 重试不传卡资料、不清空其他结果，失败保留旧秘密，成功替换当前 CPA', async () => {
   const {context} = uiFixture();
   vm.runInContext("rows = [{adsPowerSerialNumber:'paid',email:'fixture@example.invalid',password:'fixture',cardNumber:'MUST-NOT-SEND',billingCity:'MUST-NOT-SEND'}]; rowStates.push({status:'已完成',paymentConfirmed:true,jobId:'old',twoFactorKey:'old-key',cpaJson:'old-cpa',screenshotUrl:'/old.png'});",context);
-  let posted;
+  let posted, remembered;
+  context.rememberHistoryRows = (id, rows) => { remembered = [id,rows[0].__uiIndex,rows[0].cardNumber]; };
   context.fetch = async (url,init) => {
     if (url === '/api/jobs/additional') { posted = JSON.parse(init.body); return {ok:true,json:async()=>({jobId:'extra',resultToken:'token'})}; }
     return {ok:true,json:async()=>[{index:0,cpaJson:'new-cpa'}]};
   };
   await vm.runInContext("startAdditional(0,'cpa')",context);
+  assert.deepEqual(remembered, ['extra',0,'MUST-NOT-SEND']);
   assert.ok(!JSON.stringify(posted).includes('MUST-NOT-SEND'));
   assert.ok(!('password' in posted.row));
   context.payload={type:'additional_finished',jobId:'extra',index:0,option:'cpa',cpaStatus:'failed',cpaError:'授权未完成',cpaJsonAvailable:false};
@@ -241,11 +244,13 @@ test('从本行继续按顺序提交当前及后续可执行行，保留原行�
     billingAddressLine1:`address-${index}`,billingCity:`city-${index}`,billingCountry:'US'}));
   vm.runInContext("rows=fixtureRows;rowStates.push({status:'失败'}, {status:'已完成'}, {status:'失败'}, {status:'已完成',cpaJson:'saved-cpa'}, {status:'已取消'}, {}, {status:'失败',paymentConfirmed:true,twoFactorKey:'saved-key'});renderRows();",context);
   vm.runInContext("$('#concurrency').value='3'",context);
-  let posted;
+  let posted, remembered;
+  context.rememberHistoryRows = (id, rows) => { remembered = [id,Array.from(rows, row => [row.__uiIndex,row.cardNumber])]; };
   context.fetch=async(url,init)=>url==='/api/jobs'
     ? (posted=JSON.parse(init.body),{ok:true,json:async()=>({jobId:'continued',resultToken:'fixture'})})
     : {ok:true,json:async()=>[]};
   await vm.runInContext('startFromRow(2)',context);
+  assert.deepEqual(remembered, ['continued',[[2,'card-2'],[4,'card-4'],[5,'card-5']]]);
   assert.deepEqual(posted.rows.map(row=>row.__uiIndex),[2,4,5]);
   assert.equal(posted.concurrency,3);
   assert.equal(posted.planAmount,'200');
@@ -284,7 +289,7 @@ test('从本行继续紧跟重试；本行完成仍可从后续开始，没有�
 
 test('终止本行只对运行行开放，使用当前批次及原行号，重复点击只发送一次请求',async()=>{
   const {context,elements}=uiFixture();
-  vm.runInContext("rows=[{},{},{}];rowStates.push({status:'待执行',jobId:'run'},{status:'执行中',jobId:'run'},{status:'已完成',jobId:'run'});jobRunning=true;activeResultAccess={jobId:'run',resultToken:'token'};renderRows();",context);
+  vm.runInContext("rows=[{},{},{}];rowStates.push({status:'待执行',jobId:'run'},{status:'执行中',purchaseRunning:true,jobId:'run'},{status:'已完成',jobId:'run'});jobRunning=true;activeResultAccess={jobId:'run',resultToken:'token'};renderRows();",context);
   assert.equal(vm.runInContext('canStopRow(0)',context),false);
   assert.equal(vm.runInContext('canStopRow(1)',context),true);
   assert.equal(vm.runInContext('canStopRow(2)',context),false);
@@ -320,6 +325,36 @@ test('终止请求网络失败允许重新操作，独立 CPA 终止保留付款
   assert.equal(vm.runInContext('rowStates[0].status',context),'已完成');
   assert.equal(vm.runInContext('rowStates[0].twoFactorKey',context),'saved');assert.equal(vm.runInContext('rowStates[0].cpaJson',context),'old');
   assert.equal(vm.runInContext('canStopRow(0)',context),false);
+});
+
+test('确认付款立即完成主任务，仍可终止附加步骤，附加失败及后续补做保留付款结果', () => {
+  const {context,elements} = uiFixture();
+  vm.runInContext("rows=[{}];rowStates.push({status:'失败'});failedIndexes=[0];jobRunning=true;activeResultAccess={jobId:'run'};",context);
+  function deliver(type, fields = {}) {
+    context.payload = {type,index:0,jobId:'run',...fields};
+    vm.runInContext('events.onmessage({data:JSON.stringify(payload)})',context);
+  }
+  const paidAt = '2026-12-07T01:00:00Z';
+  deliver('row_started',{additionalOptions:['screenshot','2fa']});
+  assert.equal(vm.runInContext('rowStates[0].status',context),'执行中');
+  deliver('row_payment_confirmed',{timestamp:paidAt});
+  assert.match(elements.get('#task-body').innerHTML, /<td>已完成<\/td>/);
+  assert.equal(vm.runInContext('canStopRow(0)',context),true);
+  assert.equal(vm.runInContext('failedIndexes.length',context),0);
+  const exported = vm.runInContext('buildResultsRows(rows, rowStates)[1]',context);
+  assert.equal(exported[6],'已完成');
+  assert.equal(exported[9],paidAt);
+  deliver('row_stop_requested');
+  assert.match(elements.get('#task-body').innerHTML, /<td>已完成<\/td>/);
+  deliver('row_succeeded',{screenshotStatus:'failed',screenshotError:'截图超时',timestamp:'2026-12-07T01:10:00Z'});
+  assert.match(elements.get('#task-body').innerHTML, /截图超时/);
+  assert.equal(vm.runInContext('canStopRow(0)',context),false);
+  deliver('additional_started',{option:'2fa',paymentConfirmed:true});
+  assert.match(elements.get('#task-body').innerHTML, /<td>已完成<\/td>/);
+  deliver('additional_finished',{option:'2fa',twoFactorStatus:'failed',twoFactorError:'验证未完成',timestamp:'2026-12-07T01:11:00Z'});
+  assert.equal(vm.runInContext('rowStates[0].completedAt',context),paidAt);
+  assert.match(elements.get('#task-body').innerHTML, /验证未完成/);
+  assert.match(elements.get('#task-body').innerHTML, /<td>已完成<\/td>/);
 });
 
 test('支付待核实允许手动重试和从本行继续，重新导入保留提示但不锁定',async()=>{

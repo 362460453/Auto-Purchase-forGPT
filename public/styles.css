@@ -81,4 +81,4 @@ html, #task-table-wrap { overscroll-behavior-x: none; }
 .history-badge[data-status="已完成"] { color: #216843; background: #e5f2e6; }
 .history-badge[data-status="有异常"] { color: #90392f; background: #f9e8e4; }
 #batch-summary { font-size: 13px; overflow-wrap: anywhere; }
-.history-detail td:nth-child(5) { min-width: 15em; white-space: normal; overflow-wrap: anywhere; }
+.history-detail td:nth-child(6) { min-width: 15em; white-space: normal; overflow-wrap: anywhere; }

@@ -99,9 +99,9 @@ test('选中截图等待完成，失败及超时均保留已付款成功状态',
   }
 });
 
-test('Excel 结果保留套餐快照和特殊字符，空 CPA/2FA，不包含支付资料', () => {
+test('Excel 结果保留套餐快照、特殊字符及卡号，空 CPA/2FA，排除账单地址', () => {
   const records = buildResultsRows([
-    {email:'test@example.invalid', password:'a,"b\nc', cardNumber:'CARD-MUST-NOT-EXPORT', billingAddressLine1:'ADDRESS-MUST-NOT-EXPORT', cpa:'DO-NOT-INVENT', '2fa':'DO-NOT-INVENT'},
+    {email:'test@example.invalid', password:'a,"b\nc', cardNumber:'0001234567890123456', billingAddressLine1:'ADDRESS-MUST-NOT-EXPORT', cpa:'DO-NOT-INVENT', '2fa':'DO-NOT-INVENT'},
     {email:'pending@example.invalid', password:'plain'},
   ], [{status:'已完成', subscriptionType:'Pro / $100 / 月', screenshotStatus:'skipped', completedAt:'2026-11-20T00:00:00Z'}], 'Pro / $500 / 月');
   assert.deepEqual(records[0].slice(0,5), ['邮箱','密码','订阅类型','cpa','2fa']);
@@ -109,6 +109,7 @@ test('Excel 结果保留套餐快照和特殊字符，空 CPA/2FA，不包含支
   assert.deepEqual(records[1].slice(2,5), ['Pro / $100 / 月','','']);
   assert.deepEqual(records[2].slice(0,3), ['pending@example.invalid','plain','Pro / $500 / 月']);
   assert.deepEqual(records[1].slice(6,9), ['已完成','','未勾选']);
+  assert.equal(records[1][records[0].indexOf('卡号')], '0001234567890123456');
   assert.ok(!/MUST-NOT-EXPORT|DO-NOT-INVENT/.test(JSON.stringify(records)));
 });
 

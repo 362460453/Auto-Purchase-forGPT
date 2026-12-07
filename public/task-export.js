@@ -19,7 +19,7 @@ export function twoFactorStatusText(state = {}) {
 }
 
 export function buildResultsRows(rows, states, pendingSubscriptionType = '') {
-  const header = ['邮箱', '密码', '订阅类型', 'cpa', '2fa', 'AdsPower编号', '任务状态', '失败原因', '截图状态', '结束时间', '2FA状态', 'CPA状态', '发票状态'];
+  const header = ['邮箱', '密码', '订阅类型', 'cpa', '2fa', 'AdsPower编号', '任务状态', '失败原因', '截图状态', '结束时间', '2FA状态', 'CPA状态', '发票状态', '卡号'];
   const records = rows.map((row, index) => {
     const state = states[index] || {};
     const screenshotStatus = state.screenshotUrl ? '已完成'
@@ -28,7 +28,7 @@ export function buildResultsRows(rows, states, pendingSubscriptionType = '') {
       : state.additionalOptions?.includes('screenshot') ? '未完成' : '';
     // 只导出本次流程读取的 Key，绝不从导入文件伪造；未确认启用时由独立状态列明确标记。
     return [row.email, row.password, state.subscriptionType || (state.executionMode==='additional'?'':pendingSubscriptionType), state.cpaJson || '', state.twoFactorKey || '',
-      row.adsPowerSerialNumber, state.status || '待执行', state.reason || '', screenshotStatus, state.completedAt || '', twoFactorStatusText(state), cpaStatusText(state), invoiceStatusText(state)];
+      row.adsPowerSerialNumber, state.status || '待执行', state.reason || '', screenshotStatus, state.completedAt || '', twoFactorStatusText(state), cpaStatusText(state), invoiceStatusText(state), row.cardNumber];
   });
   // Excel 所有业务字段按文本保存，保留编号前导零、JSON 和换行，不把用户内容当公式。
   return [header, ...records].map(record => record.map(value => String(value ?? '')));
