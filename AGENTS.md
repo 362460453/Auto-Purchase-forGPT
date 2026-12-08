@@ -14,6 +14,7 @@
 - 自动化填写账号、银行卡和 Billing 地址后，点击 `Subscribe`。
 - 若页面出现 `Your payment was declined. Try a different card.` 等拒付或支付异常，只结束当前任务并写入失败原因；其他并发任务继续执行。
 - 不实现团队版，不把其他产品强行套用到 Pro 的流程。
+- 界面可选择 AdsPower 或比特浏览器。比特浏览器通过 `src/automation/bitbrowser.mjs` 启停窗口，返回本机调试端口后复用 AdsPower 的业务状态机。保留现有 AdsPower 的接口、自动化操作和导入格式。
 - 登录出现邮箱验证码、MFA、CAPTCHA 或风控时，只提示用户在 AdsPower 窗口中人工完成，不绕过验证。
 
 - 时间规则（2026-11-22 最新要求）：一条任务总共 10 分钟，各小阶段不额外设置结束时限。截图、下载发票、CPA、2FA 和人工登录等待全部共享任务开始时的同一个截止时间；明确的拒付、手机号要求和页面错误仍立即处理。
@@ -80,6 +81,7 @@ adsPowerSerialNumber,email,cardNumber,expires_at,cvv
 - AdsPower 页面完整展示邮箱、卡号、有效期、CVV，不再展示密码；不要自行增加脱敏。
 - 敏感字段只在当前页面内存或浏览器本地设置中使用；用户主动点击“导出 Excel”时允许下载邮箱、密码、卡号等约定的结果字段。禁止写入服务端日志、README、AGENTS、示例提交或错误消息。
 - AdsPower 模板文件和下载模板保持这五列；旧 CSV 中的 password 及额外列不导入、不传给自动化，不要求用户增加 Billing 字段。无痕模式暂停开发，保留原有密码及 mailAccess 格式。
+- 比特浏览器的模板首列为 `bitBrowserId`，支持 `id` / `ID` 表头，可填写客户端序号或完整窗口 ID。首列缺省或留空时，使用 `email` 精确匹配比特窗口的平台账号。序号和邮箱通过 `/browser/list` 匹配唯一窗口，启停和互斥使用解析后的完整 ID。其余字段与 AdsPower 一致，沿用可选 `mailAccess`。
 
 右上角“设置”保存在浏览器 `localStorage` 的 `gpt-upgrade-settings`：
 
@@ -98,6 +100,8 @@ Billing 地址规则：
 - 执行和手动重试必须复用该行第一次绑定的地址，禁止跨行借用卡、账号或地址，禁止在重试时临时换地址。
 - `billingCountry` 固定为 `US`。
 
+比特浏览器使用同一个浏览器本地设置对象中的 `bitApiBase` 和 `bitApiKey`，默认地址为 `http://127.0.0.1:54345`，密钥由使用者配置并仅随本地接口的 `x-api-key` 请求头发送。
+
 ## 5. HTTP 与事件契约
 
 ### `POST /api/jobs`
@@ -105,13 +109,14 @@ Billing 地址规则：
 请求体主要字段：
 
 - `rows`：已绑定 Billing 地址的任务行。
+- `rechargeType`：`ads` 为 AdsPower（默认），`bit` 为比特浏览器，`google-incognito` 保留原模式。比特浏览器任务按 `bitBrowserId` 识别窗口。付款及运行互斥按指纹浏览器和窗口标识记录。
 - `concurrency`：1-10，服务层再次限制边界。
 - `product`：当前只能是 `Pro`。
 - AdsPower 使用 `planAmount`：`"100"`、`"200"`、`"500"`（也接受同值数字），默认 `"200"`。HTTP 接口在启动任务前校验。
 - 未刷新的旧客户端仍可传 `multiplier`：`20x` 映射 `200`，`5x` 映射 `100`；新客户端不再用倍率表示 AdsPower 规格。无痕模式仍传原有 `multiplier`。
-- `purchase`：布尔值，缺省 true；false 只执行附加选项，至少选择一项，仅 AdsPower 支持。只做附加不要求本机付款记录，不接收卡和 Billing 地址，也不记录付款成功。
-- `additionalOptions`：数组，可选 `screenshot`、`invoice`、`cpa`、`2fa`；发票 / CPA / 2FA 仅支持 AdsPower。空数组不执行附加任务，缺省兼容旧客户端默认截图。顺序固定为截图 → 下载发票 → CPA → 2FA，未勾选的步骤不执行。
-- `apiBase`、`apiKey`：AdsPower 设置。
+- `purchase`：布尔值，缺省 true；false 只执行附加选项，至少选择一项，适用于 AdsPower 和比特浏览器。只做附加不要求本机付款记录，不接收卡和 Billing 地址，也不记录付款成功。
+- `additionalOptions`：数组，可选 `screenshot`、`invoice`、`cpa`、`2fa`；发票 / CPA / 2FA 适用于 AdsPower 和比特浏览器。空数组不执行附加任务，缺省兼容旧客户端默认截图。顺序固定为截图 → 下载发票 → CPA → 2FA，未勾选的步骤不执行。
+- `apiBase`、`apiKey`：当前所选浏览器的本地接口设置。
 
 接口校验后立即返回 HTTP 202、`jobId` 和仅当前页面保存的 `resultToken`，任务在后台运行。不要把整条自动化阻塞在 HTTP 请求上。
 
@@ -148,6 +153,7 @@ SSE 实时推送任务事件。关键类型：
 ## 6. 单条任务的完整 SOP
 
 不要跳步，也不要仅因为元素刚渲染出来就立即判断成功或失败。每一步都要等待并校验下一状态。
+比特浏览器在步骤 1–3 使用 `bitBrowserId`，调用 `POST /browser/open` 并获取本机调试端口；结束时用同一个 ID 调用 `POST /browser/close`。步骤 4 优先在当前窗口复用 ChatGPT 首页标签，缺少时新建 ChatGPT 标签，激活并确认可见后继续共用的登录检查、选档和附加功能。比特模式的首页升级入口无页面变化时仅重新定位补点一次，共用整行截止时间。
 
 1. 校验 AdsPower 当前行五个 CSV 字段，校验 Billing 国家只允许美国。
 2. 调用 AdsPower Local API 启动当前 `adsPowerSerialNumber`。
@@ -195,6 +201,7 @@ SSE 实时推送任务事件。关键类型：
 - 不得通过 JavaScript 直接设置 `element.value`，不得一次性注入整个值。
 - 外部表单可能吞键。每个卡字段按最终数字位数校验。有效期和 CVV 只允许慢速重输当前字段一次；卡号被 Stripe 刷新打断时，等待 Card 表单重新出现后继续输入剩余位数。这两种局部恢复都不能扩大成整条任务自动重试。
 - CSV 有效期采用 `MMYY`。例如 `0931` 在 Stripe 中键盘输入 `931`，页面会格式化为 `09/31`；最终仍按四位数字校验。
+- 空地址字段逐字符输入前核对焦点和已接收的前缀。输入被重绘或失焦打断时，仅对稳定的本次输入前缀补齐一次。州下拉仍为占位项时只补选一次。完整值失焦并连续两次通过校验才继续，所有等待共用整行截止时间。
 
 ### 等待
 
@@ -223,7 +230,7 @@ Stripe 的银行卡和 Billing 地址位于独立 iframe Target，不在 ChatGPT
 - 不实现“自动重试三次”或整行自动重跑。
 - 页面底部“重试”只重新提交全部失败行；每一行操作列的“重试”只重新提交该行。两种重试都通过 `__uiIndex` 映射回原表格行，并复用该行首次绑定的账号、卡和地址。
 - 单个 UI 控件因页面水合被吞点击时，可以仅补点该控件一次；有效期和 CVV 吞键时，可以仅慢速重输该字段一次；卡号被 Stripe 刷新打断时，等待 Card 表单出现后继续输入剩余位数。这些局部恢复不能扩大成整条任务自动重试。
-- 达到 `row_succeeded` 后不再算失败，也不进入“重试”列表；充值单行重试和启动整批跳过已付款行；纯附加执行可以重新执行已完成行。
+- 当前导入的行确认付款后保持已完成，充值重试和启动整批跳过这些行。重新导入视作新任务，历史付款记录不参与导入或启动校验。
 - 仅在支付成功回调后设置 `paymentConfirmed`，不得用步骤文字（如第一次点击、支付处理中）推断成功。未确认成功时拒付/超时仍为失败；确认成功后的截图异常单独记入 `screenshotError`，CPA 异常记入 `cpaError`，2FA 异常记入 `twoFactorError`；总超时保留已有截图、CPA JSON 和 Key，不得重跑充值。
 
 ## 10. AdsPower 生命周期
@@ -334,9 +341,9 @@ AdsPower 启动
 
 - 每次任务从开始执行起一共 10 分钟，包含浏览器启动。购买任务内的截图 → 下载发票 → CPA → 2FA 与购买过程共用原截止时间，不增加任何附加时长。用户单独发起一个附加任务时，该次任务也只建立一次 10 分钟截止时间，内部小阶段同样共享。
 - `runAdditionalJob` 与购买服务分离，仅调用共用附加动作。`POST /api/jobs/additional` 每次只接收一个 `option` 和 Profile/账号/行号，不传银行卡及地址，不进入充值状态机。
-- 服务从完整本地日志恢复已付款 Profile（兼容旧 `row_succeeded` 及新 `row_payment_confirmed`），`GET /api/paid-profiles` 用于导入时恢复付款状态和套餐。付款记录只用于禁止再次购买，不能作为附加任务的准入条件；同一 Profile 跨批次互斥。付款记录按 Profile 编号匹配，不能用于换绑其他账号后的重复购买。
-- 已付款行始终禁用充值重试；所有 AdsPower 行均可单独执行截图、发票、CPA、2FA，不要求本机有付款日志。独立执行发 `additional_started` / `additional_progress` / `additional_finished`，只更新当前项字段，失败不进入充值失败列表。
-- 秘密按字段及批次来源读取，新失败的空结果不能擦掉上次已取回的 Key/CPA；其他附加项结果不受影响。刷新页面只能恢复付款记录，不能恢复秘密，仍需先导出。
+- 服务从本地日志保留付款记录供 `GET /api/paid-profiles` 查询。每次导入从待执行开始，服务端根据当前请求和窗口占用状态受理任务。
+- 当前列表中的已付款行走独立截图、发票、CPA、2FA 操作。独立执行通过 `additional_started` / `additional_progress` / `additional_finished` 更新所选附加项。
+- 秘密按字段及批次来源读取，新失败的空结果不能擦掉上次已取回的 Key/CPA。当前页面的私有结果请在刷新前导出。
 - 返回首页 → 可点击头像 → Settings 菜单 → 设置内容 → Billing 套餐与邮箱完整。所有页面等待共用本次任务剩余时间，不再单独使用 60/8/10/20 秒结束阶段。新版主页优先精确识别 Open profile menu，继续使用 CDP 鼠标。CPA 输入逐字符及 Tab 后按实际内容校验，最多慢速重输当前字段一次，不另设 1.5 秒阶段超时。
 - 2026-11-22 已在 14622 实机确认独立截图从启动到关闭 Profile 成功，Paid / Pro 200 与 Billing email 同时入镜；CPA 输入修复和独立 2FA 入口仅模拟验证，没有新增实际授权或启用结果。
 - CPA 新标签握手、控制命令、授权导航、同源加载及 token 请求全部使用本次任务剩余时间。整行结束统一中止未返回的 CDP/请求并关闭当前 Profile；不重复导航、不重复兑换。浏览器明确导航失败立即结束 CPA，诊断不包含授权 URL、code、verifier 或 token。
@@ -360,8 +367,8 @@ AdsPower 启动
 - 主页面的充值是独立复选框，默认勾选，附加项默认截图。选择充值走 runUpgradeJob；不选充值走 runAdditionalBatch，不能经过价格、卡或支付状态机。保留旧 HTTP 客户端缺省充值行为。
 - 只做附加的 CSV 可只带 adsPowerSerialNumber、email，未提供卡字段设空；模板仍提供五列。客户端及服务端均只向附加服务传 Profile、邮箱和原 UI 行号。
 - 纯附加批量任务每行只启动一次浏览器，所选项共用一次 10 分钟截止时间。共用原顺序并发池，失败/完成释放空位，停止排队取消未领取行，终止本行只中止当前行。
-- 多项附加事件包含 additionalOptions、purchase:false、additionalStatus。paymentConfirmed 只能来源于已有真实付款记录；没有付款记录的附加成功不能生成 row_succeeded / row_payment_confirmed 或写入付款台账。
+- 多项附加事件包含 additionalOptions、purchase:false、additionalStatus，前端沿用当前导入行已确认的付款状态。附加任务只发送附加结果事件。
 - 前端要区分执行完成和付款成功，保留待核实付款标记、未选附加项及以前取得的秘密和文件。无付款记录的纯附加行不使用当前全局充值金额伪造订阅类型；已知套餐保持原快照。
-- 从本行继续、主启动按当前执行选项确定可执行行：充值跳过已付款/待核实，纯附加允许重复执行；所有选项执行期间锁定。单项按钮可在任何导入 AdsPower 行使用。
+- 从本行继续、主启动按当前执行选项确定可执行行：充值跳过当前列表中已确认付款的行，待核实行允许手动执行，纯附加允许重复执行。所有选项执行期间锁定。
 
 - 批量重试按当前模式取行：充值使用充值失败列表，纯附加仅重试 additionalStatus=failed 的行；两种失败不能混合，已付款的附加异常仍允许纯附加重试。

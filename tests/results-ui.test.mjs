@@ -227,14 +227,81 @@ test('独立 CPA 重试不传卡资料、不清空其他结果，失败保留旧
   assert.equal(vm.runInContext('canRetryRow(0)',context),false);
 });
 
-test('重新导入按已付款记录恢复独立操作，并阻止再次充值', async () => {
-  const {context}=uiFixture();
-  vm.runInContext("rows=[{adsPowerSerialNumber:'paid'}];rowStates.push({});",context);
-  context.fetch=async()=>({ok:true,json:async()=>[{serialNumber:'paid',subscriptionType:'Pro / $200 / 月',paidAt:'fixture'}]});
-  await vm.runInContext('recoverPaidRows()',context);
-  assert.equal(vm.runInContext('canRetryRow(0)',context),false);
+test('重新导入已付款窗口从待执行开始，本页忽略旧批次的付款事件', async () => {
+  const {context,handlers,elements}=uiFixture();
+  context.crypto={getRandomValues:array=>array.fill(0)};
+  const requests=[];
+  context.fetch=async url=>{
+    requests.push(url);
+    return {ok:true,json:async()=>({jobId:'new-job',resultToken:'fixture'})};
+  };
+  vm.runInContext("rows=[{adsPowerSerialNumber:'paid'}];rowStates.push({paymentConfirmed:true,status:'已完成'});",context);
+  const file={name:'fixture.csv',text:async()=> 'adsPowerSerialNumber,email\npaid,fixture@example.invalid'};
+  await handlers.get('#csv-file:change')({target:{files:[file],value:'fixture.csv'}});
+  assert.deepEqual(requests,[]);
+  vm.runInContext("events.onmessage({data:JSON.stringify({type:'row_payment_confirmed',jobId:'old-job',index:0})})",context);
+  assert.match(elements.get('#task-body').innerHTML,/<td>待执行<\/td>/);
   assert.equal(vm.runInContext('canRunAdditional(0)',context),true);
-  assert.equal(vm.runInContext('rowStates[0].subscriptionType',context),'Pro / $200 / 月');
+  assert.equal(vm.runInContext('canRetryRow(0)',context),true);
+  await vm.runInContext('startJob(rows)',context);
+  assert.deepEqual(requests,['/api/jobs']);
+});
+
+test('切换比特浏览器后导入窗口 ID，并仅发送比特设置和对应窗口资料', async () => {
+  const {context,handlers,download,downloadName,elements} = uiFixture();
+  const stored = new Map([['gpt-upgrade-settings',JSON.stringify({apiKey:'fixture-ads',other:'keep'})]]);
+  context.localStorage = {getItem:key=>stored.get(key),setItem:(key,value)=>stored.set(key,value)};
+  vm.runInContext("settings.apiKey='fixture-ads';loadSettingsForm();$('#settings-dialog').close=()=>{};$('#bitbrowser-api-key').value='fixture-bit';",context);
+  handlers.get('#settings-form:submit')({preventDefault(){}});
+  const settings = JSON.parse(stored.get('gpt-upgrade-settings'));
+  assert.equal(settings.bitApiBase,'http://127.0.0.1:54345');
+  assert.equal(settings.bitApiKey,'fixture-bit');
+  assert.equal(settings.apiKey,'fixture-ads');
+  assert.equal(settings.other,'keep');
+  handlers.get('#recharge-type:change')({target:{value:'bit'}});
+  handlers.get('#download-template:click')({preventDefault(){}});
+  assert.match(await download().text(),/^bitBrowserId,email,cardNumber,expires_at,cvv,mailAccess/);
+  assert.equal(downloadName(),'gpt-upgrade-bitbrowser-template.csv');
+  context.crypto = {getRandomValues:array=>array.fill(0)};
+  let posted;
+  context.fetch = async (url, init) => {
+    assert.equal(url,'/api/jobs');
+    posted = JSON.parse(init.body);
+    return {ok:true,json:async()=>({jobId:'bit',resultToken:'fixture'})};
+  };
+  const file={name:'bit.csv',text:async()=> 'ID,email,cardNumber,expires_at,cvv\nbit-window,fixture@example.invalid,fixture-card,0931,fixture-cvv'};
+  await handlers.get('#csv-file:change')({target:{files:[file],value:'bit.csv'}});
+  assert.match(elements.get('#file-name').textContent,/比特浏览器/);
+  assert.equal(elements.get('#profile-heading').textContent,'比特窗口 ID / 序号');
+  assert.match(elements.get('#task-body').innerHTML,/<td>bit-window<\/td>/);
+  assert.equal(vm.runInContext('canRetryRow(0)',context),true);
+  vm.runInContext("$('#purchase-option').checked=true",context);
+  await vm.runInContext('startJob(rows)',context);
+  assert.equal(posted.rechargeType,'bit');
+  assert.equal(posted.apiKey,'fixture-bit');
+  assert.equal(posted.rows[0].bitBrowserId,'bit-window');
+  assert.equal(posted.rows[0].adsPowerSerialNumber,undefined);
+  assert.equal(posted.planAmount,'200');
+  assert.equal(vm.runInContext('buildResultsRows(rows,rowStates)[0][5]',context),'比特窗口 ID / 序号');
+  assert.equal(vm.runInContext('buildResultsRows(rows,rowStates)[1][5]',context),'bit-window');
+});
+
+test('比特浏览器模板可省略窗口标识列，由服务端按邮箱匹配', async () => {
+  const {context,handlers,elements} = uiFixture();
+  handlers.get('#recharge-type:change')({target:{value:'bit'}});
+  context.crypto = {getRandomValues:array=>array.fill(0)};
+  let posted;
+  context.fetch = async (url, init) => {
+    assert.equal(url,'/api/jobs');
+    posted = JSON.parse(init.body);
+    return {ok:true,json:async()=>({jobId:'bit-by-email',resultToken:'fixture'})};
+  };
+  const file={name:'bit.csv',text:async()=> 'email,cardNumber,expires_at,cvv\nfixture@example.invalid,fixture-card,0931,fixture-cvv'};
+  await handlers.get('#csv-file:change')({target:{files:[file],value:'bit.csv'}});
+  assert.match(elements.get('#task-body').innerHTML,/<td>按邮箱匹配<\/td>/);
+  await vm.runInContext('startJob(rows)',context);
+  assert.equal(posted.rows[0].bitBrowserId,'');
+  assert.equal(posted.rows[0].email,'fixture@example.invalid');
 });
 
 test('从本行继续按顺序提交当前及后续可执行行，保留原行号和绑定资料，跳过付款成功', async () => {
@@ -357,20 +424,18 @@ test('确认付款立即完成主任务，仍可终止附加步骤，附加失�
   assert.match(elements.get('#task-body').innerHTML, /<td>已完成<\/td>/);
 });
 
-test('支付待核实允许手动重试和从本行继续，重新导入保留提示但不锁定',async()=>{
+test('当前任务支付待核实时允许手动重试和从本行继续',async()=>{
   const {context}=uiFixture();
   vm.runInContext("rows=[{adsPowerSerialNumber:'review'},{adsPowerSerialNumber:'next'}];rowStates.push({status:'待核实',paymentReviewRequired:true},{});",context);
   assert.equal(vm.runInContext('canRetryRow(0)',context),true);
   assert.deepEqual(Array.from(vm.runInContext('retryIndexes()',context)),[0]);
   let posted;
-  context.fetch=async(url,init)=>url==='/api/jobs'
-    ? (posted=JSON.parse(init.body),{ok:true,json:async()=>({jobId:'new',resultToken:'token'})})
-    : {ok:true,json:async()=>[{serialNumber:'review',paymentReviewRequired:true}]};
+  context.fetch=async(url,init)=>{
+    assert.equal(url,'/api/jobs');
+    posted=JSON.parse(init.body);
+    return {ok:true,json:async()=>({jobId:'new',resultToken:'token'})};
+  };
   await vm.runInContext('startFromRow(0)',context);assert.deepEqual(posted.rows.map(row=>row.__uiIndex),[0,1]);
-  vm.runInContext('jobRunning=false;rowStates[0]={}',context);
-  await vm.runInContext('recoverPaidRows()',context);
-  assert.equal(vm.runInContext('rowStates[0].status',context),'待核实');assert.equal(vm.runInContext('canRunAdditional(0)',context),true);
-  assert.equal(vm.runInContext('canRetryRow(0)',context),true);
 });
 
 test('单项发票下载只传账号及 Profile，按原批次保存 PDF，失败保留旧文件和 Key',async()=>{
@@ -441,23 +506,25 @@ test('充值可单独运行；无执行项时禁用启动；附加完成后仍�
 });
 
 
-test('同一个文件可重新导入，取消文件选择保留当前任务，待核实不锁住启动',async()=>{
+test('同一个文件可重新导入，取消文件选择保留当前任务，重新导入清除上次的待核实标记',async()=>{
   const {context,handlers,elements}=uiFixture();
   context.crypto={getRandomValues:array=>array.fill(0)};
-  context.fetch=async()=>({ok:true,json:async()=>[{serialNumber:'review',paymentReviewRequired:true}]});
   const file={name:'fixture.csv',text:async()=> 'adsPowerSerialNumber,email\nreview,fixture@example.invalid'};
   for(let i=0;i<2;i++){
     const target={files:[file],value:'same-file.csv'};
     await handlers.get('#csv-file:change')({target});
     assert.equal(target.value,'');
     assert.equal(vm.runInContext('rows.length',context),1);
-    assert.equal(vm.runInContext('rowStates[0].status',context),'待核实');
+    assert.equal(vm.runInContext('rowStates[0].paymentReviewRequired',context),undefined);
+    assert.match(elements.get('#task-body').innerHTML,/<td>待执行<\/td>/);
     assert.equal(elements.get('#start').disabled,false);
-    assert.equal(elements.get('#retry-failed').disabled,false);
+    assert.equal(elements.get('#retry-failed').disabled,true);
     assert.match(elements.get('#file-name').textContent,/fixture.csv/);
+    vm.runInContext("rowStates[0]={status:'待核实',paymentReviewRequired:true}",context);
   }
   await handlers.get('#csv-file:change')({target:{files:[],value:''}});
   assert.equal(vm.runInContext('rows.length',context),1);
+  assert.equal(vm.runInContext('rowStates[0].status',context),'待核实');
   vm.runInContext("events.onmessage({data:JSON.stringify({type:'row_payment_confirmed',index:0,subscriptionType:'Pro / $200 / 月'})})",context);
   assert.equal(vm.runInContext('rowStates[0].paymentReviewRequired',context),false);
   assert.equal(vm.runInContext('canRetryRow(0)',context),false);

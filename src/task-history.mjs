@@ -37,6 +37,7 @@ export function createTaskHistory(events = []) {
     const message = event.message || '';
     if (event.type === 'job_started') {
       batch.started = event.timestamp;
+      if (event.rechargeType === 'bit') batch.rechargeType = 'bit';
       batch.title = localizeHistoryText(event.historyTitle || message.split('已启动')[0] || '任务');
       batch.expected = Number(message.match(/已启动：\s*(\d+) 条/)?.[1] || 0);
       for (const item of event.historyRows || []) rowFor(item.index).serial = item.serial;
@@ -45,7 +46,7 @@ export function createTaskHistory(events = []) {
       batch.ended = event.timestamp;
       batch.failed = event.type === 'job_failed';
     }
-    const prefix = /^第 (\d+) 条 \/ (?:AdsPower ([^：]+)|谷歌无痕模式)：/.exec(message);
+    const prefix = /^第 (\d+) 条 \/ (?:(?:AdsPower|比特浏览器) ([^：]+)|谷歌无痕模式)：/.exec(message);
     const index = event.index ?? (prefix ? Number(prefix[1]) - 1 : undefined);
     if (!Number.isInteger(index) || index < 0) return;
     const row = rowFor(index);
@@ -78,7 +79,8 @@ export function createTaskHistory(events = []) {
     const status = active ? '执行中' : batch.failed || failed || exceptions ? '有异常'
       : unknown || (!batch.ended && total === 0) ? '结果未确认' : cancelled ? '含取消' : '已完成';
     return {id:batch.id, started:batch.started, ended:batch.ended, title:batch.title, status, total,
-      completed, failed, cancelled, exceptions, unknown, ...(includeRows ? {rows} : {})};
+      completed, failed, cancelled, exceptions, unknown, ...(batch.rechargeType ? {rechargeType:batch.rechargeType} : {}),
+      ...(includeRows ? {rows} : {})};
   }
   events.forEach(capture);
   return {capture,

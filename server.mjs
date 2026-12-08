@@ -4,6 +4,7 @@ import {appendFile, mkdir, readFile, readdir} from 'node:fs/promises';
 import {extname, isAbsolute, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {runUpgradeJob, runAdditionalJob, runAdditionalBatch} from './src/automation/gpt-upgrade.mjs';
+import {resolveBitBrowserWindowIds} from './src/automation/bitbrowser.mjs';
 import {resolveProSelection} from './src/automation/pro-plans.mjs';
 import {resolveAdditionalOptions} from './src/automation/post-purchase.mjs';
 import {createPaidProfiles} from './src/paid-profiles.mjs';
@@ -50,6 +51,7 @@ function persistedEvent(payload) {
     jobId: payload.jobId,
     index: Number.isInteger(payload.index) ? payload.index : undefined,
     message: payload.message,
+    ...(payload.rechargeType === 'bit' ? {rechargeType:'bit'} : {}),
   };
   if (payload.type === 'row_payment_confirmed' || payload.paymentReviewRequired) {
     event.serialNumber = payload.serialNumber; event.subscriptionType = payload.subscriptionType;
@@ -88,7 +90,7 @@ async function recentEventLogs(limit = 1000) {
 
 const jobs = new Map();
 const privateResults = createJobResults();
-// 从全部本地成功事件恢复付款记录，热更新或重新导入后仍禁止重复充值。
+// 保留历史查询所用的付款记录，任务提交只检查当前批次资料和窗口占用。
 const savedEvents = await recentEventLogs(0);
 const paidProfiles = createPaidProfiles(savedEvents);
 const history = createTaskHistory(savedEvents);
@@ -164,9 +166,14 @@ async function handleRequest(request, response) {
         throw new Error('验证密码格式无效');
       }
       const additional = request.url.endsWith('/additional');
+      const rechargeType = input.rechargeType ?? 'ads';
+      if (!['ads', 'bit', 'google-incognito'].includes(rechargeType)) throw new Error('请选择支持的浏览器');
+      const bitMode = rechargeType === 'bit';
+      const profileField = bitMode ? 'bitBrowserId' : 'adsPowerSerialNumber';
+      const browserEvent = bitMode ? {rechargeType} : {};
       if(input.purchase!==undefined&&typeof input.purchase!=='boolean')throw new Error('充值选项必须是布尔值');
       const purchase=!additional&&input.purchase!==false;
-      if(!purchase&&input.rechargeType&&input.rechargeType!=='ads')throw new Error('仅 AdsPower 支持独立附加任务');
+      if (!purchase && rechargeType === 'google-incognito') throw new Error('仅指纹浏览器支持独立附加任务');
       const taskRows = additional ? [input.row] : input.rows;
       if (!Array.isArray(taskRows) || !taskRows.length || taskRows.some(row => !row || typeof row !== 'object')) throw new Error('请先导入 CSV');
       if (taskRows.length > 100) throw new Error('单次最多支持 100 条记录');
@@ -174,8 +181,8 @@ async function handleRequest(request, response) {
       if (taskRows.some(row => row.mailAccess !== undefined && (typeof row.mailAccess !== 'string' || row.mailAccess.length > 16384))) {
         throw new Error('mailAccess 必须是长度不超过 16384 的字符串');
       }
-      // 兼容旧控制台：AdsPower 任务不接收密码，登录失效时改为等待人工处理。
-      if (!additional && input.rechargeType !== 'google-incognito') {
+      // 指纹浏览器任务不接收密码，登录失效时改为等待人工处理。
+      if (!additional && rechargeType !== 'google-incognito') {
         input.rows = taskRows.map(({password: _ignored, ...row}) => row);
       }
       if (additional) {
@@ -187,8 +194,8 @@ async function handleRequest(request, response) {
           throw new Error('任务行号无效或重复');
         }
         if(purchase)resolveProSelection(input);
-        input.additionalOptions = resolveAdditionalOptions(input.additionalOptions, input.rechargeType);
-        if(input.rechargeType!=='google-incognito'&&!input.additionalOptions.includes('2fa')){
+        input.additionalOptions = resolveAdditionalOptions(input.additionalOptions, rechargeType);
+        if(rechargeType!=='google-incognito'&&!input.additionalOptions.includes('2fa')){
           input.rows=input.rows.map(({mailAccess:_ignored,...row})=>row);
         }
       }
@@ -196,25 +203,33 @@ async function handleRequest(request, response) {
         const options=additional?[input.option]:input.additionalOptions;
         if(!options.length)throw new Error('请至少选择充值或一个附加功能');
         if(options.includes('cpa')&&taskRows.some(row=>!row.email))throw new Error('CPA 需要当前行邮箱');
-        if(!additional)input.rows=taskRows.map((row,index)=>({adsPowerSerialNumber:row.adsPowerSerialNumber,email:row.email,__uiIndex:row.__uiIndex??index,
+        if(!additional)input.rows=taskRows.map((row,index)=>({[profileField]:row[profileField],email:row.email,__uiIndex:row.__uiIndex??index,
           ...(options.includes('2fa')&&row.mailAccess?{mailAccess:row.mailAccess}:{})}));
       }
-      const serials = !purchase || input.rechargeType !== 'google-incognito'
-        ? taskRows.map(row => String(row.adsPowerSerialNumber || '').trim()) : [];
-      if (serials.some(serial => !serial)) throw new Error('AdsPower 编号不能为空');
+      const references = rechargeType !== 'google-incognito' ? taskRows.map(row => String(row[profileField] || '').trim()) : [];
+      if (bitMode && references.some(id => id && !/^[A-Za-z0-9_-]+$/.test(id))) throw new Error('比特浏览器窗口 ID 或序号格式无效，请核对 bitBrowserId 列');
+      if (!bitMode && references.some(reference => !reference)) throw new Error('AdsPower 编号不能为空');
+      const apiBase = input.apiBase || (bitMode ? process.env.BITBROWSER_API_BASE : process.env.ADSPOWER_API_BASE);
+      const apiKey = input.apiKey || (bitMode ? process.env.BITBROWSER_API_KEY : process.env.ADSPOWER_API_KEY);
+      const serials = bitMode ? await resolveBitBrowserWindowIds(references, {apiBase, apiKey}, taskRows.map(row => row.email)) : references;
+      if (bitMode) {
+        // 序号、账号邮箱或完整 ID 可能指向同一个窗口，启停和互斥统一使用解析后的 ID。
+        if (additional) input.row = {...input.row, [profileField]:serials[0]};
+        else input.rows = input.rows.map((row, index) => ({...row, [profileField]:serials[index]}));
+      }
       if (new Set(serials).size !== serials.length) throw new Error('同一批次不能重复使用同一个 Profile');
-      if (serials.some(serial => busyProfiles.has(serial))) throw new Error('该 Profile 正在执行任务，请等待结束');
-      if (purchase && serials.some(serial => paidProfiles.has(serial))) throw new Error('存在已付款的 Profile，请取消勾选充值后运行附加功能');
-      // 待核实记录用于展示，不再拦截用户主动提交的新任务；仍保持运行中 Profile 互斥。
+      // 同一个浏览器窗口同一时间只允许一个批次使用。
+      const busyKeys = serials.map(serial => `${rechargeType}:${serial}`);
+      if (busyKeys.some(key => busyProfiles.has(key))) throw new Error('该 Profile 正在执行任务，请等待结束');
       const jobId = crypto.randomUUID();
       const resultToken = privateResults.create(jobId);
       const job = {stopped:false, rowControls:new Map()};
       jobs.set(jobId, job);
-      serials.forEach(serial => busyProfiles.add(serial));
-      const common = {jobId, apiBase:input.apiBase || process.env.ADSPOWER_API_BASE,
+      busyKeys.forEach(key => busyProfiles.add(key));
+      const common = {jobId, rechargeType, apiBase, apiKey,
         // 验证密码仅留在本批运行上下文，不加入任务结果、广播或磁盘日志。
         verificationPassword: (additional ? input.option === '2fa' : input.additionalOptions.includes('2fa')) ? input.verificationPassword || '' : '',
-        apiKey:input.apiKey || process.env.ADSPOWER_API_KEY, onEvent:payload => publish({jobId, ...payload}),
+        onEvent:payload => publish({jobId, ...browserEvent, ...payload}),
         registerRowControl:(index, stop) => {
           job.rowControls.set(index, stop);
           return () => { if (job.rowControls.get(index) === stop) job.rowControls.delete(index); };
@@ -222,18 +237,18 @@ async function handleRequest(request, response) {
       const optionNames = {screenshot:'截图',invoice:'发票',cpa:'CPA','2fa':'2FA'};
       const historyTitle = [...(purchase ? ['充值'] : []), ...(additional ? [input.option] : input.additionalOptions).map(key => optionNames[key])].join('、');
       // 批次清单只记录原行号和 Profile，便于还原尚未开始的账号。
-      const historyRows = taskRows.map((row,index) => ({index:row.__uiIndex ?? index,serial:serials[index] || ''}));
-      publish({type:'job_started',jobId,purchase,historyTitle,historyRows,message:additional ? '独立附加任务已启动' : `${purchase?'充值任务':'附加任务'}已启动：${taskRows.length} 条，并发 ${input.concurrency || 1}`});
+      const historyRows = taskRows.map((row,index) => ({index:row.__uiIndex ?? index,serial:references[index] || serials[index] || ''}));
+      publish({type:'job_started',jobId,...browserEvent,purchase,historyTitle,historyRows,message:additional ? '独立附加任务已启动' : `${purchase?'充值任务':'附加任务'}已启动：${taskRows.length} 条，并发 ${input.concurrency || 1}`});
       // 独立入口只传账号与 Profile，根本不进入购买服务，也不传银行卡或账单地址。
       const work = additional
-        ? runAdditionalJob({...common, option:input.option, row:{adsPowerSerialNumber:input.row.adsPowerSerialNumber,
+        ? runAdditionalJob({...common, option:input.option, row:{[profileField]:input.row[profileField],
           email:input.row.email, __uiIndex:input.row.__uiIndex,
-          ...(input.option==='2fa'&&input.row.mailAccess?{mailAccess:input.row.mailAccess}:{})}, paymentConfirmed:paidProfiles.has(input.row.adsPowerSerialNumber)})
+          ...(input.option==='2fa'&&input.row.mailAccess?{mailAccess:input.row.mailAccess}:{})}})
         : purchase ? runUpgradeJob({...input, ...common, shouldStop:() => job.stopped})
-        : runAdditionalBatch({...common, rows:input.rows, additionalOptions:input.additionalOptions, concurrency:input.concurrency, shouldStop:()=>job.stopped, isPaid:serial=>paidProfiles.has(serial)});
+        : runAdditionalBatch({...common, rows:input.rows, additionalOptions:input.additionalOptions, concurrency:input.concurrency, shouldStop:()=>job.stopped});
       work.then(results => publish({type:'job_finished',jobId,results}))
         .catch(() => publish({type:'job_failed',jobId,message:'任务执行异常，请检查当前附加结果及浏览器状态'}))
-        .finally(() => { jobs.delete(jobId); serials.forEach(serial => busyProfiles.delete(serial)); });
+        .finally(() => { jobs.delete(jobId); busyKeys.forEach(key => busyProfiles.delete(key)); });
       send(response, 202, {jobId, resultToken});
     } catch (error) { send(response, 400, {error:error.message}); }
     return;

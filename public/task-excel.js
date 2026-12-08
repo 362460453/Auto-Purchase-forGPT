@@ -41,7 +41,8 @@ export async function buildResultsWorkbook(rows, states, pendingSubscriptionType
   }
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet('任务结果', {views:[{state:'frozen', xSplit:1, ySplit:1}]});
-  const widths = [34,22,23,36,30,18,16,44,26,28,32,32,28,24,34];
+  const profileWidth = records[0][5] === '比特窗口 ID / 序号' ? 35 : 18;
+  const widths = [34,22,23,36,30,profileWidth,16,44,26,28,32,32,28,24,34];
   sheet.columns = widths.map(width => ({width}));
   sheet.addRows(records);
   sheet.autoFilter = {from:{row:1,column:1}, to:{row:records.length,column:imageColumn}};

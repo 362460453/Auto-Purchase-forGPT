@@ -48,7 +48,7 @@ export function resolveProSelection({ rechargeType = 'ads', planAmount, multipli
   const amount = planAmount == null
     ? (multiplier == null ? '200' : { '20x': '200', '5x': '100' }[multiplier])
     : String(planAmount);
-  if (!PRO_AMOUNTS.includes(amount)) throw new Error('AdsPower Pro 规格只支持 $100、$200、$500 / 月');
+  if (!PRO_AMOUNTS.includes(amount)) throw new Error(`${rechargeType === 'bit' ? '比特浏览器' : 'AdsPower'} Pro 规格只支持 $100、$200、$500 / 月`);
   return { amount, label: `$${amount} / 月` };
 }
 

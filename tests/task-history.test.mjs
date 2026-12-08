@@ -70,13 +70,13 @@ test('最近任务详情按批次和原行号显示完整卡号，旧批次保�
     append(...nodes) { this.children.push(...nodes); },
     replaceChildren(...nodes) { this.children = nodes; },
   });
-  const nodes = new Map(['#batch-title','#batch-summary','#history-rows'].map(id => [id,createNode()]));
+  const nodes = new Map(['#batch-title','#batch-summary','#history-rows','#history-profile-heading'].map(id => [id,createNode()]));
   const batch = {title:'充值',started:'2026-12-07',status:'已完成',completed:2,total:2,failed:0,cancelled:0,
     rows:[{index:2,serial:'101',status:'已完成'}, {index:8,serial:'103',status:'已完成'}]};
   const context = vm.createContext({
     localStorage:{getItem:key => saved.get(key) ?? null,setItem:(key,value) => saved.set(key,value)},
     document:{createElement:createNode,querySelector:id => nodes.get(id)},
-    fetch:async url => ({ok:true,json:async () => ({...batch,id:url.split('/').at(-1)})}),
+    fetch:async url => ({ok:true,json:async () => ({...batch,id:url.split('/').at(-1),rechargeType:url.endsWith('/paid')?'bit':undefined})}),
   });
   vm.runInContext(source, context);
 
@@ -89,7 +89,9 @@ test('最近任务详情按批次和原行号显示完整卡号，旧批次保�
   assert.deepEqual(JSON.parse(saved.get('task-history-rows:paid'))[8], {email:'last@example.invalid',cardNumber:card});
   const details = () => nodes.get('#history-rows').children.map(row => row.children.slice(0,5).map(cell => cell.textContent));
   await vm.runInContext("loadHistoryDetail('paid')", context);
+  assert.equal(nodes.get('#history-profile-heading').textContent,'比特窗口 ID / 序号');
   assert.deepEqual(details(), [[3,'101','first@example.invalid','—','已完成'], [9,'103','last@example.invalid',card,'已完成']]);
   await vm.runInContext("loadHistoryDetail('legacy')", context);
+  assert.equal(nodes.get('#history-profile-heading').textContent,'AdsPower 编号');
   assert.deepEqual(details()[1], [9,'103','legacy@example.invalid','—','已完成']);
 });

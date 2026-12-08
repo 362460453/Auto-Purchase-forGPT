@@ -5,6 +5,7 @@ import { buildResultsExcel } from './task-excel.js';
 const $ = (selector) => document.querySelector(selector);
 const csvColumns = {
   ads: ['adsPowerSerialNumber', 'email', 'cardNumber', 'expires_at', 'cvv', 'mailAccess'],
+  bit: ['bitBrowserId', 'email', 'cardNumber', 'expires_at', 'cvv', 'mailAccess'],
   'google-incognito': ['email', 'password', 'cardNumber', 'expires_at', 'cvv', 'mailAccess'],
 };
 let rechargeType = 'ads';
@@ -13,10 +14,11 @@ const rowStates = [];
 let failedIndexes = [];
 let jobRunning = false;
 let exportRunning = false;
+let importVersion = 0;
 let stopRequested = false;
 let activeResultAccess = null;
 let resultAccesses = [];
-const defaultSettings = { apiBase: 'http://127.0.0.1:50325', apiKey: '' };
+const defaultSettings = { apiBase: 'http://127.0.0.1:50325', apiKey: '', bitApiBase: 'http://127.0.0.1:54345', bitApiKey: '' };
 function storedSettings() {
   try { return JSON.parse(localStorage.getItem('gpt-upgrade-settings') || '{}'); }
   catch { return {}; }
@@ -25,6 +27,8 @@ const stored = storedSettings();
 const settings = {
   apiBase: stored.apiBase || defaultSettings.apiBase,
   apiKey: typeof stored.apiKey === 'string' ? stored.apiKey : defaultSettings.apiKey,
+  bitApiBase: stored.bitApiBase || defaultSettings.bitApiBase,
+  bitApiKey: typeof stored.bitApiKey === 'string' ? stored.bitApiKey : defaultSettings.bitApiKey,
   verificationPassword: typeof stored.verificationPassword === 'string' ? stored.verificationPassword : '',
 };
 // 用户提供的 OR 地址按整条维护；街道、城市、州、邮编不得拆开随机组合。
@@ -88,11 +92,17 @@ function parseCsv(text) {
 function csvRows(text, type) {
   const records = parseCsv(text);
   const header = (records.shift() || []).map((value, index) => index === 0 ? value.replace(/^\uFEFF/, '') : value);
-  const requiredColumns = type==='ads' ? ['adsPowerSerialNumber','email'] : (csvColumns[type] || csvColumns.ads);
+  const columns = csvColumns[type] || csvColumns.ads;
+  // 比特客户端可提供 ID 表头，内部统一按 bitBrowserId 传递窗口 ID。
+  if (type === 'bit' && !header.includes('bitBrowserId')) {
+    const idIndex = header.findIndex(column => column.toLowerCase() === 'id');
+    if (idIndex !== -1) header[idIndex] = 'bitBrowserId';
+  }
+  const requiredColumns = type === 'google-incognito' ? columns : type === 'bit' ? ['email'] : columns.slice(0, 2);
   const missing = requiredColumns.filter((column) => !header.includes(column));
   if (missing.length) throw new Error(`CSV 缺少字段：${missing.join('、')}`);
   // F 列 mailAccess 可缺省，只保留在当前行内存；旧模板密码及其他列不导入。
-  const importedColumns = type === 'google-incognito' ? header : csvColumns.ads;
+  const importedColumns = type === 'google-incognito' ? header : columns;
   return records.map((values) => Object.fromEntries(importedColumns.map((key) => [key, values[header.indexOf(key)] || ''])));
 }
 function randomInt(maxExclusive) {
@@ -144,7 +154,7 @@ function canRetryRow(index) {
   const state = rowStates[index] || {};
   if(jobRunning||!hasExecutionSelection()||state.status==='执行中')return false;
   if(!purchaseSelected())return Boolean(rows[index]);
-  // 待核实只保留结果提示，按用户要求允许主动重新启动；已确认付款仍走原有附加功能入口。
+  // 当前导入的任务行确认付款后保留结果，重新导入时从待执行开始。
   return !state.paymentConfirmed&&(state.status!=='已完成'||state.executionMode==='additional');
 }
 function retryIndexes() {
@@ -194,34 +204,20 @@ function startFromRow(index) {
   return startJob(taskRows);
 }
 const additionalLabels = {screenshot:'截图', invoice:'下载发票', cpa:'CPA', '2fa':'2FA'};
-function canRunAdditional(index) {
-  return rechargeType === 'ads' && !jobRunning && Boolean(rows[index]);
+const browserNames = {ads:'AdsPower', bit:'比特浏览器', 'google-incognito':'谷歌无痕模式'};
+function profileField() { return rechargeType === 'bit' ? 'bitBrowserId' : 'adsPowerSerialNumber'; }
+function browserConnection() {
+  return rechargeType === 'bit'
+    ? {apiBase:settings.bitApiBase, apiKey:settings.bitApiKey}
+    : {apiBase:settings.apiBase, apiKey:settings.apiKey};
 }
-async function recoverPaidRows() {
-  if (rechargeType !== 'ads') return;
-  const snapshot = rows;
-  const response = await fetch('/api/paid-profiles', {cache:'no-store'});
-  if (!response.ok) throw new Error('付款记录读取失败，请稍后重试');
-  const records = await response.json();
-  if (snapshot !== rows) return;
-  const paid = new Map(records.map(record => [record.serialNumber, record]));
-  rows.forEach((row, index) => {
-    const record = paid.get(String(row.adsPowerSerialNumber).trim());
-    if (!record) return;
-    if (record.paymentReviewRequired) {
-      rowStates[index] = {...rowStates[index], paymentReviewRequired:true, status:'待核实',
-        reason:'上次付款已提交但结果未确认，可手动重试；请留意账单是否已扣款', subscriptionType:record.subscriptionType};
-      failedIndexes = failedIndexes.filter(item => item !== index);
-      return;
-    }
-    rowStates[index] = {...rowStates[index], paymentConfirmed:true, status:'已完成', reason:'',
-      subscriptionType:record.subscriptionType || rowStates[index]?.subscriptionType || 'Pro / 历史付款记录',
-      completedAt:rowStates[index]?.completedAt || record.paidAt};
-    failedIndexes = failedIndexes.filter(item => item !== index);
-  });
+function canRunAdditional(index) {
+  return rechargeType !== 'google-incognito' && !jobRunning && Boolean(rows[index]);
 }
 function renderRows() {
-  $('#password-heading').hidden = rechargeType === 'ads';
+  const fingerprint = rechargeType !== 'google-incognito';
+  $('#password-heading').hidden = fingerprint;
+  $('#profile-heading').textContent = rechargeType === 'bit' ? '比特窗口 ID / 序号' : 'AdsPower 编号';
   $('#task-body').innerHTML = rows.map((row, index) => {
     const state = rowStates[index] || {};
     const reason = state.reason || [state.screenshotError, state.invoiceError, state.cpaError, state.twoFactorError].filter(Boolean).join('；');
@@ -234,61 +230,75 @@ function renderRows() {
       ? `<button type="button" class="row-shot" data-screenshot="${escapeHtml(state.screenshotUrl)}" title="单击放大"><img src="${escapeHtml(state.screenshotUrl)}" alt="Billing 截图"></button>`
       : escapeHtml(state.screenshotError ? '截图失败' : '');
     const copyDisabled = state.screenshotUrl ? '' : ' disabled';
-    const additionalButtons = rechargeType === 'ads' ? Object.entries(additionalLabels).map(([option, label]) =>
+    const additionalButtons = fingerprint ? Object.entries(additionalLabels).map(([option, label]) =>
       `<button type="button" class="row-additional" data-additional="${option}" data-row-index="${index}" title="单独执行${label}，保留付款结果"${canRunAdditional(index) ? '' : ' disabled'}>${state.additionalRunning === option ? `${label}中…` : label}</button>`).join('') : '';
     const passwordCell = rechargeType === 'google-incognito' ? `<td>${escapeHtml(row.password)}</td>` : '';
     const status = state.rowStopRequested && !state.paymentConfirmed ? '终止中…' : state.status || '待执行';
-    return `<tr><td>${escapeHtml(row.adsPowerSerialNumber)}</td><td>${escapeHtml(row.email)}</td>${passwordCell}<td>${escapeHtml(row.cardNumber)}</td><td>${escapeHtml(row.expires_at)}</td><td>${escapeHtml(row.cvv)}</td><td title="${escapeHtml(billingAddressText(row))}">${escapeHtml(billingAddressText(row))}</td><td>${escapeHtml(status)}</td><td>${escapeHtml(twoFactorStatusText(state))}</td><td>${escapeHtml(cpaStatusText(state))}</td><td>${escapeHtml(invoiceStatusText(state))}${state.invoiceFileName ? `<button type="button" class="secondary" data-save-invoice="${index}">保存发票</button>` : ''}</td><td${reasonAttr}>${escapeHtml(reason)}</td><td class="row-actions"><button type="button" class="row-retry" title="按当前执行选项重试本行" data-retry-index="${index}"${retryDisabled}>重试</button><button type="button" class="row-continue" data-continue-index="${index}" title="从本行往下执行所选任务"${continueDisabled}>从本行继续</button>${stopButton}${additionalButtons}</td><td><button type="button" class="row-copy" data-copy-screenshot="${escapeHtml(state.screenshotUrl || '')}"${copyDisabled}>复制</button></td><td>${screenshot}</td></tr>`;
+    const profileText = row[profileField()] || (rechargeType === 'bit' ? '按邮箱匹配' : '');
+    return `<tr><td>${escapeHtml(profileText)}</td><td>${escapeHtml(row.email)}</td>${passwordCell}<td>${escapeHtml(row.cardNumber)}</td><td>${escapeHtml(row.expires_at)}</td><td>${escapeHtml(row.cvv)}</td><td title="${escapeHtml(billingAddressText(row))}">${escapeHtml(billingAddressText(row))}</td><td>${escapeHtml(status)}</td><td>${escapeHtml(twoFactorStatusText(state))}</td><td>${escapeHtml(cpaStatusText(state))}</td><td>${escapeHtml(invoiceStatusText(state))}${state.invoiceFileName ? `<button type="button" class="secondary" data-save-invoice="${index}">保存发票</button>` : ''}</td><td${reasonAttr}>${escapeHtml(reason)}</td><td class="row-actions"><button type="button" class="row-retry" title="按当前执行选项重试本行" data-retry-index="${index}"${retryDisabled}>重试</button><button type="button" class="row-continue" data-continue-index="${index}" title="从本行往下执行所选任务"${continueDisabled}>从本行继续</button>${stopButton}${additionalButtons}</td><td><button type="button" class="row-copy" data-copy-screenshot="${escapeHtml(state.screenshotUrl || '')}"${copyDisabled}>复制</button></td><td>${screenshot}</td></tr>`;
   }).join('');
   $('#export-results').disabled = rows.length === 0 || exportRunning;
   $('#export-results').textContent = exportRunning ? '正在导出…' : '导出 Excel';
-  for (const control of document.querySelectorAll('#purchase-option, #csv-file, #recharge-type, #billing-state, #concurrency, input[name=planAmount], input[name=multiplier], input[name=additionalOptions]')) control.disabled = jobRunning || (control.id==='purchase-option'&&rechargeType!=='ads') || (['planAmount','multiplier'].includes(control.name)&&!purchaseSelected()) || (control.name === 'additionalOptions' && ['invoice', 'cpa', '2fa'].includes(control.value) && rechargeType !== 'ads');
+  for (const control of document.querySelectorAll('#purchase-option, #csv-file, #recharge-type, #billing-state, #concurrency, input[name=planAmount], input[name=multiplier], input[name=additionalOptions]')) control.disabled = jobRunning || (control.id==='purchase-option'&&!fingerprint) || (['planAmount','multiplier'].includes(control.name)&&!purchaseSelected()) || (control.name === 'additionalOptions' && ['invoice', 'cpa', '2fa'].includes(control.value) && !fingerprint);
   $('#task-count').textContent = `${rows.length} 条`;
   $('#task-table-wrap').classList.toggle('scrollable', rows.length > 10);
   $('#task-list').hidden = rows.length===0; $('#start').disabled = jobRunning || !hasExecutionSelection() || rows.length === 0 || !rows.some((_, index) => canRetryRow(index)); $('#retry-failed').disabled = jobRunning || retryIndexes().length === 0; $('#stop-all').disabled = !jobRunning || stopRequested;
 }
-function loadSettingsForm() { $('#adspower-api-base').value = settings.apiBase; $('#adspower-api-key').value = settings.apiKey; $('#verification-password').value = settings.verificationPassword; }
+function loadSettingsForm() {
+  $('#adspower-api-base').value = settings.apiBase;
+  $('#adspower-api-key').value = settings.apiKey;
+  $('#bitbrowser-api-base').value = settings.bitApiBase;
+  $('#bitbrowser-api-key').value = settings.bitApiKey;
+  $('#verification-password').value = settings.verificationPassword;
+}
 $('#settings-open').addEventListener('click', () => { loadSettingsForm(); $('#settings-dialog').showModal(); });
 $('#settings-cancel').addEventListener('click', () => $('#settings-dialog').close());
 $('#settings-form').addEventListener('submit', (event) => {
   event.preventDefault();
   settings.apiBase = $('#adspower-api-base').value.trim().replace(/\/$/, '');
   settings.apiKey = $('#adspower-api-key').value.trim();
+  settings.bitApiBase = $('#bitbrowser-api-base').value.trim().replace(/\/$/, '') || defaultSettings.bitApiBase;
+  settings.bitApiKey = $('#bitbrowser-api-key').value.trim();
   // 现有密码由用户在本地设置，不写进源码或 CSV；保留空格，避免改变用户的实际密码。
   settings.verificationPassword = $('#verification-password').value;
   localStorage.setItem('gpt-upgrade-settings', JSON.stringify({...storedSettings(), ...settings}));
   $('#settings-dialog').close();
-  $('#activity').textContent = 'AdsPower 设置已保存';
+  $('#activity').textContent = '浏览器设置已保存';
 });
 $('#recharge-type').addEventListener('change', (event) => {
+  if (jobRunning) { event.target.value = rechargeType; return; }
+  importVersion++;
   activeResultAccess = null;
   resultAccesses = [];
   rechargeType = event.target.value;
-  if(rechargeType!=='ads')$('#purchase-option').checked=true;
+  const incognito = rechargeType === 'google-incognito';
+  if (incognito) $('#purchase-option').checked = true;
   for (const option of document.querySelectorAll('input[name=additionalOptions]')) {
-    option.disabled = ['invoice', 'cpa', '2fa'].includes(option.value) && rechargeType !== 'ads';
+    option.disabled = ['invoice', 'cpa', '2fa'].includes(option.value) && incognito;
     if (option.disabled) option.checked = false;
   }
-  $('#ads-plan-options').hidden = rechargeType !== 'ads';
-  $('#incognito-plan-options').hidden = rechargeType === 'ads';
+  $('#ads-plan-options').hidden = incognito;
+  $('#incognito-plan-options').hidden = !incognito;
   rows = [];
   rowStates.length = 0;
   failedIndexes = [];
   $('#csv-file').value = '';
   $('#file-name').textContent = '尚未选择文件';
   $('#validation').hidden = true;
-  $('#task-list').hidden = true;
-  $('#start').disabled = true;
-  $('#export-results').disabled = true;
-  $('#activity').textContent = rechargeType === 'ads' ? '当前为 AdsPower 充值' : '当前为谷歌无痕模式充值';
+  renderRows();
+  $('#activity').textContent = rechargeType === 'bit' ? '当前为比特浏览器，bitBrowserId 留空时按邮箱匹配窗口' : `当前为 ${browserNames[rechargeType]} 充值`;
 });
 $('#csv-file').addEventListener('change', async (event) => {
   const file = event.target.files?.[0];
   // 先保留 File 再清空选择器，同一个文件下一次也会触发 change；取消选择不清空已有任务。
   event.target.value = '';
   if (!file || jobRunning) return;
+  const mode = rechargeType;
+  const version = ++importVersion;
   try {
-    const importedRows = csvRows(await file.text(), rechargeType);
+    const content = await file.text();
+    if (version !== importVersion || jobRunning) return;
+    const importedRows = csvRows(content, mode);
     if (!importedRows.length) throw new Error('CSV 没有账号记录');
     if (importedRows.length > 100) throw new Error('单次最多支持 100 条记录');
     activeResultAccess = null;
@@ -297,11 +307,11 @@ $('#csv-file').addEventListener('change', async (event) => {
     rowStates.length = rows.length;
     rowStates.fill({});
     failedIndexes = [];
-    await recoverPaidRows();
-    $('#file-name').textContent = `${file.name} · ${rows.length} 条 · ${rechargeType === 'ads' ? 'AdsPower' : '谷歌无痕模式'} · ${$('#billing-state').selectedOptions[0].textContent}`;
+    $('#file-name').textContent = `${file.name} · ${rows.length} 条 · ${browserNames[mode]} · ${$('#billing-state').selectedOptions[0].textContent}`;
     $('#validation').hidden = true;
     renderRows();
   } catch (error) {
+    if (version !== importVersion) return;
     rows = []; rowStates.length = 0; failedIndexes = [];
     renderRows();
     $('#validation').hidden = false;
@@ -315,11 +325,12 @@ $('#download-template').addEventListener('click', (event) => {
   const header = columns.join(',');
   const example = rechargeType === 'ads'
     ? '10001,name@example.com,4111111111111111,0931,123,'
-    : 'name@example.com,填入邮箱密码,4111111111111111,0931,123,name@example.com----client_id----refresh_token';
+    : rechargeType === 'bit' ? ',name@example.com,4111111111111111,0931,123,'
+      : 'name@example.com,填入邮箱密码,4111111111111111,0931,123,name@example.com----client_id----refresh_token';
   const blob = new Blob([`${header}\n${example}\n`], {type:'text/csv'});
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
-  link.download = 'gpt-upgrade-template.csv';
+  link.download = rechargeType === 'bit' ? 'gpt-upgrade-bitbrowser-template.csv' : 'gpt-upgrade-template.csv';
   link.click();
   URL.revokeObjectURL(link.href);
 });
@@ -370,7 +381,8 @@ const events = new EventSource('/api/events');
 events.onmessage = (event) => {
   const payload = JSON.parse(event.data);
   if (['job_started','row_payment_confirmed','row_cancelled','row_failed','row_succeeded','additional_finished','job_finished','job_failed'].includes(payload.type)) scheduleHistoryRefresh();
-  if (activeResultAccess && payload.jobId && payload.jobId !== activeResultAccess.jobId) return;
+  // 未启动任务的新导入只更新历史列表，其他批次的事件不能把当前行标成已付款。
+  if (payload.jobId && (activeResultAccess ? payload.jobId !== activeResultAccess.jobId : !jobRunning)) return;
   $('#activity').textContent = payload.message || (payload.type === 'job_finished' ? '本批任务已结束' : '');
   if (payload.type === 'job_stop_requested') { stopRequested = true; renderRows(); }
   if (payload.type === 'job_finished' || payload.type === 'job_failed') {
@@ -409,7 +421,7 @@ events.onmessage = (event) => {
     }
     if (['additional_started', 'additional_progress', 'additional_finished'].includes(payload.type)) {
       const options=payload.additionalOptions || (payload.option?[payload.option]:previous.additionalOptions||[]);
-      const paid=Boolean(previous.paymentConfirmed||payload.paymentConfirmed);
+      const paid=Boolean(previous.paymentConfirmed);
       const finished=payload.type==='additional_finished';
       const failed=payload.additionalStatus==='failed'||options.some(option=>(payload[`${option==='2fa'?'twoFactor':option}Status`]||previous[`${option==='2fa'?'twoFactor':option}Status`])==='failed');
       rowStates[payload.index]={...mergeAdditionalResult(previous,payload,options,payload.jobId),jobId:payload.jobId,
@@ -563,7 +575,7 @@ document.addEventListener('click', (event) => {
   hideScreenshotZoom();
 });
 function selectedPlan() {
-  return rechargeType === 'ads'
+  return rechargeType !== 'google-incognito'
     ? {planAmount:document.querySelector('input[name="planAmount"]:checked').value}
     : {multiplier:document.querySelector('input[name="multiplier"]:checked').value};
 }
@@ -602,6 +614,7 @@ $('#export-results').addEventListener('click', async () => {
 });
 async function saveInvoice(index) {
   const state=rowStates[index];
+  const profileId=rows[index]?.[profileField()];
   const jobId=state?.invoiceFileNameLoadedJobId||state?.invoiceFileNameJobId||state?.jobId;
   const access=resultAccesses.find(item=>item.jobId===jobId);
   if(!access||!state?.invoiceFileName)return;
@@ -609,7 +622,7 @@ async function saveInvoice(index) {
     const response=await fetch(`/api/jobs/${jobId}/invoices/${index}`,{headers:{Authorization:`Bearer ${access.resultToken}`},cache:'no-store'});
     if(!response.ok)throw new Error('发票读取失败，请单独重新下载');
     const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');
-    link.href=url;link.download=`invoice-${rows[index].adsPowerSerialNumber}.pdf`;link.click();
+    link.href=url;link.download=`invoice-${profileId || index + 1}.pdf`;link.click();
     setTimeout(()=>URL.revokeObjectURL(url),1000);
     $('#activity').textContent='发票 PDF 已保存';
   }catch(error){$('#activity').textContent=error.message;}
@@ -617,10 +630,11 @@ async function saveInvoice(index) {
 
 async function startAdditional(index, option) {
   if (!canRunAdditional(index) || !additionalLabels[option]) return;
+  const sourceRows = rows;
   // 先补取旧批次的秘密再开始新任务，跨批次结果按字段分别归属。
   try { await refreshPrivateResults(); }
   catch (error) { $('#activity').textContent = error.message; return; }
-  if (!canRunAdditional(index)) return;
+  if (sourceRows !== rows || !canRunAdditional(index)) return;
   const row = rows[index];
   const previousAccess = activeResultAccess;
   jobRunning = true;
@@ -629,9 +643,9 @@ async function startAdditional(index, option) {
   renderRows();
   try {
     const response = await fetch('/api/jobs/additional', {method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({option, row:{adsPowerSerialNumber:row.adsPowerSerialNumber, email:row.email, __uiIndex:index,
+      body:JSON.stringify({option, rechargeType, row:{[profileField()]:row[profileField()], email:row.email, __uiIndex:index,
         ...(option==='2fa'&&row.mailAccess?{mailAccess:row.mailAccess}:{})},
-        apiBase:settings.apiBase, apiKey:settings.apiKey,
+        ...browserConnection(),
         ...(option==='2fa'?{verificationPassword:settings.verificationPassword}:{})})});
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || '附加任务启动失败');
@@ -668,12 +682,14 @@ async function startJob(taskRows) {
       additionalOptions, subscriptionType:purchase?subscriptionType:(previous.paymentConfirmed||previous.paymentReviewRequired?previous.subscriptionType:'')};
   }
   // 只执行附加功能时不传卡资料或 Billing 地址，后台也再次剔除；不把所选充值金额当成已订阅套餐。
-  const purchaseRows = rechargeType==='ads'&&!additionalOptions.includes('2fa')
+  const fingerprint = rechargeType !== 'google-incognito';
+  const idField = profileField();
+  const purchaseRows = fingerprint&&!additionalOptions.includes('2fa')
     ? taskRows.map(({mailAccess:_ignored,...row})=>row) : taskRows;
-  const input={rows:purchase?purchaseRows:taskRows.map(row=>({adsPowerSerialNumber:row.adsPowerSerialNumber,email:row.email,__uiIndex:row.__uiIndex,
+  const input={rows:purchase?purchaseRows:taskRows.map(row=>({[idField]:row[idField],email:row.email,__uiIndex:row.__uiIndex,
     ...(additionalOptions.includes('2fa')&&row.mailAccess?{mailAccess:row.mailAccess}:{})})),
-    purchase,concurrency:Number($('#concurrency').value),rechargeType,additionalOptions,apiBase:settings.apiBase,apiKey:settings.apiKey,
-    ...(rechargeType==='ads'&&additionalOptions.includes('2fa')?{verificationPassword:settings.verificationPassword}:{}),
+    purchase,concurrency:Number($('#concurrency').value),rechargeType,additionalOptions,...browserConnection(),
+    ...(fingerprint&&additionalOptions.includes('2fa')?{verificationPassword:settings.verificationPassword}:{}),
     ...(purchase?{product:$('#product').value,...selectedPlan()}:{})};
   jobRunning = true;
   stopRequested = false;

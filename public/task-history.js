@@ -45,7 +45,8 @@ export async function loadRecentHistory() {
       link.rel = 'noopener';
       const badge = element('span', batch.status, 'history-badge');
       badge.dataset.status = batch.status;
-      link.append(element('strong', batch.title), badge, element('span', counts(batch)),
+      const title = batch.rechargeType === 'bit' ? `比特浏览器 · ${batch.title}` : batch.title;
+      link.append(element('strong', title), badge, element('span', counts(batch)),
         element('small', time(batch.started) + ' · ' + batch.id.slice(0,8)));
       return link;
     });
@@ -58,6 +59,7 @@ export async function loadRecentHistory() {
 
 export async function loadHistoryDetail(id) {
   const heading = document.querySelector('#batch-title');
+  const profileHeading = document.querySelector('#history-profile-heading');
   const summary = document.querySelector('#batch-summary');
   const body = document.querySelector('#history-rows');
   try {
@@ -71,6 +73,7 @@ export async function loadHistoryDetail(id) {
       else legacyEmails = JSON.parse(localStorage.getItem('task-history-emails:' + id)) || {};
     } catch { /* 浏览器记录不可读时仍展示服务端任务结果。 */ }
     heading.textContent = batch.title + ' · ' + time(batch.started);
+    profileHeading.textContent = batch.rechargeType === 'bit' ? '比特窗口 ID / 序号' : 'AdsPower 编号';
     summary.textContent = [batch.status, counts(batch), '批次 ' + batch.id].join('　');
     body.replaceChildren(...batch.rows.map(row => {
       const tr = document.createElement('tr');

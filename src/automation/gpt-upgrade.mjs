@@ -2,6 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import { startAdsPowerProfile, stopAdsPowerProfile } from './adspower.mjs';
+import { startBitBrowserProfile, stopBitBrowserProfile } from './bitbrowser.mjs';
 import { startGoogleIncognitoBrowser, stopGoogleIncognitoBrowser } from './google-incognito.mjs';
 import { inspectLatestInvoice, inspectInvoiceDownload, downloadInvoicePdf } from './invoice.mjs';
 import { inspectBillingProof, setBillingBrowserZoom, readBillingBrowserZoom } from './billing-proof.mjs';
@@ -130,7 +131,7 @@ function connectCdp(webSocketUrl, timeoutMilliseconds = 30000) {
         },
       });
     });
-    socket.addEventListener('error', () => failConnection('无法连接 AdsPower 的 CDP 页面'));
+    socket.addEventListener('error', () => failConnection('无法连接浏览器的 CDP 页面'));
     socket.addEventListener('close', () => {
       task?.signal?.removeEventListener('abort', abortConnection);
       failConnection('CDP 连接在握手完成前关闭');
@@ -155,7 +156,7 @@ function connectCdp(webSocketUrl, timeoutMilliseconds = 30000) {
 async function getTargets(debugPort) {
   assertTaskActive();
   const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`, {signal:taskWaitScope.getStore()?.signal});
-  if (!response.ok) throw new Error(`读取 AdsPower 页面失败：HTTP ${response.status}`);
+  if (!response.ok) throw new Error(`读取浏览器页面失败：HTTP ${response.status}`);
   return response.json();
 }
 
@@ -169,14 +170,60 @@ function isChatGptHomeTarget(item) {
 }
 
 async function connectChatGptPage(debugPort, options = {}) {
+  if (options.rechargeType === 'bit') return connectBitChatGptPage(debugPort, options.onStep);
   const targets = await getTargets(debugPort);
   const chatPages = targets.filter((item) => item.type === 'page' && /chatgpt\.com/i.test(item.url || ''));
   const homePage = chatPages.find((item) => isChatGptHomeUrl(item.url));
   const target = (options.preferHome && homePage)
     || chatPages[0]
     || targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
-  if (!target?.webSocketDebuggerUrl) throw new Error('AdsPower 没有可控制的页面');
+  if (!target?.webSocketDebuggerUrl) throw new Error('浏览器没有可控制的页面');
   return connectCdp(target.webSocketDebuggerUrl);
+}
+
+async function connectBitChatGptPage(debugPort, onStep = () => {}) {
+  onStep('查找比特窗口中的 ChatGPT 标签');
+  const listTargets = () => getTargets(debugPort).catch(() => null);
+  // 窗口先打开、调试标签随后就绪，等到能读取标签列表才决定是否新建。
+  const targets = await waitForValue(listTargets, Array.isArray, CHECKOUT_WAIT_MILLISECONDS, '比特窗口调试标签尚未就绪');
+  const chatGptPages = targets.filter(item => item.type === 'page' && item.webSocketDebuggerUrl).flatMap(item => {
+    try {
+      const url = new URL(item.url);
+      return url.origin === 'https://chatgpt.com' ? [{item, isHome:url.pathname === '/' && !url.hash}] : [];
+    } catch {
+      return [];
+    }
+  });
+  let target = (chatGptPages.find(tab => tab.isHome) || chatGptPages[0])?.item;
+  if (!target) {
+    onStep('在当前比特窗口新建 ChatGPT 标签');
+    const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`, {signal:taskWaitScope.getStore()?.signal});
+    const endpoint = response.ok ? await response.json() : null;
+    if (!endpoint?.webSocketDebuggerUrl) throw new Error('比特浏览器未返回可用的标签创建接口');
+    const browser = await connectCdp(endpoint.webSocketDebuggerUrl);
+    let targetId;
+    try {
+      ({targetId} = await browser.command('Target.createTarget', {url:'https://chatgpt.com/'}));
+    } finally {
+      browser.close();
+    }
+    if (!targetId) throw new Error('比特浏览器未返回新建 ChatGPT 标签标识');
+    target = await waitForValue(async () => (await listTargets())?.find(item => item.id === targetId && item.webSocketDebuggerUrl),
+      Boolean, CHECKOUT_WAIT_MILLISECONDS, '新建的 ChatGPT 标签尚不可控制');
+  }
+
+  // 比特窗口常把工作台放在前台。先激活目标标签，再等待页面可见，随后才能进行页面操作。
+  const page = await connectCdp(target.webSocketDebuggerUrl);
+  try {
+    await page.command('Page.bringToFront');
+    await waitForValue(() => evaluate(page, 'document.visibilityState === "visible"').catch(() => false),
+      Boolean, CHECKOUT_WAIT_MILLISECONDS, '比特窗口中的 ChatGPT 标签尚未切到前台');
+    onStep('已切到 ChatGPT 标签');
+    return page;
+  } catch (error) {
+    page.close();
+    throw error;
+  }
 }
 
 async function evaluate(client, expression, awaitPromise = false, commandTimeoutMilliseconds) {
@@ -317,7 +364,8 @@ async function clickExactText(client, text, options = {}) {
   await mouseClick(client, clickPoint);
 }
 
-async function waitForSettingsTransition(confirmState, retryClick, timeoutMilliseconds, message, onStep = () => {}) {
+async function waitForNavigationTransition(confirmState, retryClick, timeoutMilliseconds, message, onStep = () => {},
+  retryMessage = '设置导航尚未跳转，已重新定位并补点一次，继续等待页面变化') {
   const started = Date.now();
   let retried = false;
   // 8 秒只触发一次当前导航控件的补点，不是阶段超时；之后仍等待原整行截止时间。
@@ -328,7 +376,7 @@ async function waitForSettingsTransition(confirmState, retryClick, timeoutMillis
       // 重试函数必须重新读取当前坐标；目标暂时不存在时继续等，不能点击旧位置。
       if (await retryClick()) {
         retried = true;
-        onStep('设置导航尚未跳转，已重新定位并补点一次，继续等待页面变化');
+        onStep(retryMessage);
       }
     }
     return false;
@@ -338,11 +386,11 @@ async function waitForSettingsTransition(confirmState, retryClick, timeoutMillis
 async function clickAndConfirm(client, text, options, confirmState, confirmTimeoutMilliseconds, confirmMessage) {
   if (options.retryNavigation && await confirmState()) return true;
   await clickExactText(client, text, options);
-  if (options.retryNavigation) return waitForSettingsTransition(confirmState, async () => {
+  if (options.retryNavigation) return waitForNavigationTransition(confirmState, async () => {
     if (await confirmState()) return false;
     await clickExactText(client, text, options);
     return true;
-  }, confirmTimeoutMilliseconds, confirmMessage, options.onStep);
+  }, confirmTimeoutMilliseconds, confirmMessage, options.onStep, options.retryMessage);
   try {
     return await waitForValue(confirmState, Boolean, confirmTimeoutMilliseconds, confirmMessage);
   } catch (firstError) {
@@ -795,16 +843,10 @@ async function focusAndType(client, selector, value, options = {}) {
   const initial = await evaluate(client, `(() => {
     const element = document.querySelector(${JSON.stringify(selector)});
     if (!element) return null;
-    // 地址可能在上一次读取后被自动填充；聚焦和清空前再检查，保留页面已有内容。
-    if (${Boolean(options.skipIfFilled)} && String(element.value || '').trim()) return {skipped:true};
     element.scrollIntoView?.({block:'center', inline:'center'});
     element.focus();
     return {active: document.activeElement === element, length: String(element.value || '').length};
   })()`);
-  if (initial?.skipped) {
-    options.onSkip?.(`${options.label || '地址字段'} 已有内容，跳过输入`);
-    return 'skipped';
-  }
   if (!initial?.active) throw new Error(`输入框不存在或不能聚焦：${options.label || selector}`);
 
   // 所有输入都逐字符发送 keyDown/char/keyUp，随后 Tab 失焦，让页面自己的校验逻辑生效。
@@ -823,16 +865,6 @@ async function focusAndType(client, selector, value, options = {}) {
   })()`);
   const normalize = options.normalize || ((item) => String(item || '').trim());
   const accepted = state => state && normalize(state.value) === normalize(value) && !state.invalid;
-  if (options.waitForValidation) {
-    // Stripe 失焦后可能重绘或延迟校验；地址连续两次匹配才继续，共用整行剩余时间。
-    // 不重填、不把任意非空值当成功；持续缺失、内容不符或无效时在总截止时间结束，禁止进入支付。
-    let consecutive = 0;
-    await waitForValue(async () => ({accepted:Boolean(accepted(await readState()))}), state => {
-      consecutive = state.accepted ? consecutive + 1 : 0;
-      return consecutive >= 2;
-    }, STRIPE_WAIT_MILLISECONDS, `${options.label || selector} 尚未稳定接受键盘输入`);
-    return;
-  }
   if (!accepted(await readState())) {
     throw new Error(`${options.label || selector} 的键盘输入未被页面接受`);
   }
@@ -1198,39 +1230,141 @@ async function fillStripeCard(debugPort, row, onStep = () => {}) {
   }
 }
 
-async function readStripeFieldFilled(client, selector) {
+async function readStripeAddressControl(client, selector, focusValue = null) {
   return evaluate(client, `(() => {
     const element = document.querySelector(${JSON.stringify(selector)});
-    if (!element) return {found:false, filled:false};
-    const value = String(element.value || '').trim();
-    const text = String(element.selectedOptions?.[0]?.textContent || '').trim();
-    // 普通输入框没有 selectedOptions，不能用空的选项文字把已有地址误判成未填写。
-    const placeholder = element.tagName === 'SELECT' && (!value
-      || /^(select|choose|state|province)$/i.test(value)
-      || /^(select|choose|state|province)$/i.test(text));
-    return {found:true, filled: Boolean(value) && !placeholder};
+    if (!element) return null;
+    const rect = element.getBoundingClientRect();
+    const ready = rect.width > 0 && rect.height > 0 && !element.disabled && !element.readOnly;
+    const read = () => {
+      const value = String(element.value || '');
+      const option = element.selectedOptions?.[0];
+      const text = String(option?.textContent || '').trim();
+      const prompt = /^(?:(?:select|choose)(?:\\s+.+)?|state|province)$/i;
+      const placeholder = element.tagName === 'SELECT' && (option?.disabled || prompt.test(value.trim()) || prompt.test(text));
+      return {value, text, filled:Boolean(value.trim()) && !placeholder};
+    };
+    const before = read();
+    const focusValue = ${JSON.stringify(focusValue)};
+    // 只给已确认的前缀或空字段聚焦，防止回到重绘后已被自动填充的控件时继续打字。
+    if (ready && focusValue !== null && (focusValue === '' ? !before.filled : before.value === focusValue)) {
+      element.scrollIntoView?.({block:'center', inline:'center'});
+      element.focus();
+    }
+    return {...read(), ready, focused:document.activeElement === element,
+      caretAtEnd:element.selectionStart == null || element.selectionStart === String(element.value || '').length,
+      invalid:element.getAttribute('aria-invalid') === 'true'};
   })()`);
 }
 
 async function fillStripeAddressFieldIfEmpty(client, selector, value, options = {}) {
-  const state = await readStripeFieldFilled(client, selector);
-  // 地址被 Stripe 自动填充或上次留下内容时，禁止清空重填，避免把 City / ZIP 等连带冲掉。
-  if (state?.filled) {
-    options.onSkip?.(`${options.label || '地址字段'} 已有内容，跳过输入`);
+  const label = options.label || '地址字段';
+  const expected = String(value || '').trim();
+  const onStep = options.onStep || (() => {});
+  const start = await waitForValue(async () => {
+    const state = await readStripeAddressControl(client, selector, '');
+    return state?.ready && (state.filled || state.focused) ? {filled:state.filled} : null;
+  }, Boolean, STRIPE_WAIT_MILLISECONDS, `${label} 输入框尚未准备好`);
+  if (start.filled) {
+    onStep(`${label} 已有内容，跳过输入`);
     return 'skipped';
   }
-  return await focusAndType(client, selector, value, {
-    ...options, skipIfFilled:true, waitForValidation:true,
-  }) || 'typed';
+
+  const typeSuffix = async (prefix, intervalMilliseconds) => {
+    let typed = prefix;
+    for (const character of expected.slice(prefix.length)) {
+      const state = await readStripeAddressControl(client, selector);
+      if (!typed && state?.filled) return 'prefilled';
+      if (!state?.ready || !state.focused || !state.caretAtEnd || state.value !== typed) break;
+      await typeWithKeyboard(client, character, {intervalMilliseconds});
+      typed += character;
+    }
+  };
+
+  const waitForResult = async allowResume => {
+    let previous = null;
+    let tabbed = false;
+    // 只等整行剩余时间。两次一致才认定输入已稳定，或认定本次输入确实只留下了前缀。
+    return await waitForValue(async () => {
+      const state = await readStripeAddressControl(client, selector);
+      const complete = state?.ready && state.value.trim() === expected;
+      if (complete && state.focused && !tabbed) {
+        await dispatchKey(client, 'Tab', 'Tab', 9);
+        tabbed = true;
+        previous = null;
+        return null;
+      }
+      const action = complete && !state.invalid && !state.focused ? 'done'
+        : allowResume && state?.ready && state.value !== expected && expected.startsWith(state.value) ? 'resume' : '';
+      const result = action ? {action, prefix:state.value} : null;
+      const stable = result && previous?.action === action && previous.prefix === result.prefix;
+      previous = result;
+      return stable ? result : null;
+    }, Boolean, STRIPE_WAIT_MILLISECONDS, `${label} 尚未稳定接受键盘输入`);
+  };
+
+  if (await typeSuffix('', options.intervalMilliseconds) === 'prefilled') {
+    onStep(`${label} 已有内容，跳过输入`);
+    return 'skipped';
+  }
+  const first = await waitForResult(true);
+  if (first.action === 'done') return 'typed';
+
+  // 只补本次输入留下的前缀，最多一次。控件改填了其他内容时保留原值并等待校验。
+  const resumed = await readStripeAddressControl(client, selector, first.prefix);
+  if (resumed?.ready && resumed.focused && resumed.value === first.prefix) {
+    onStep(`${label} 输入被打断，继续补齐当前字段`);
+    if (first.prefix) await dispatchKey(client, 'End', 'End', 35);
+    await typeSuffix(first.prefix, 180);
+  }
+  await waitForResult(false);
+  return 'typed';
 }
 
-async function chooseStripeSelectIfEmpty(client, selector, searchText, acceptedValues, label, onSkip = () => {}) {
-  const state = await readStripeFieldFilled(client, selector);
-  if (state?.filled) {
-    onSkip(`${label} 已有内容，跳过选择`);
+async function chooseStripeSelectIfEmpty(client, selector, searchText, acceptedValues, label, onStep = () => {}) {
+  const start = await waitForValue(async () => {
+    const state = await readStripeAddressControl(client, selector, '');
+    return state?.ready && (state.filled || state.focused) ? {filled:state.filled} : null;
+  }, Boolean, STRIPE_WAIT_MILLISECONDS, `${label} 下拉框尚未准备好`);
+  if (start.filled) {
+    onStep(`${label} 已有内容，跳过选择`);
     return 'skipped';
   }
-  await chooseSelectWithKeyboard(client, selector, searchText, acceptedValues, label);
+  const focused = async () => (await readStripeAddressControl(client, selector))?.focused;
+  const choose = async () => {
+    if (!(await focused())) return;
+    await dispatchKey(client, 'Home', 'Home', 36);
+    for (const character of searchText) {
+      if (!(await focused())) break;
+      await typeWithKeyboard(client, character);
+    }
+    if (await focused()) await dispatchKey(client, 'Enter', 'Enter', 13);
+    if (await focused()) await dispatchKey(client, 'Tab', 'Tab', 9);
+  };
+  const normalize = value => value.trim().toLowerCase();
+  const accepted = acceptedValues.map(value => normalize(String(value)));
+  // 失焦后州选项可能随表单重绘，连续两次确认实际选中项再填邮编。
+  const waitForSelection = async allowRetry => {
+    let previous = '';
+    return await waitForValue(async () => {
+      const state = await readStripeAddressControl(client, selector);
+      const matched = state?.ready && state.filled && !state.invalid && !state.focused
+        && [state.value, state.text].some(value => accepted.includes(normalize(value)));
+      const action = matched ? 'done' : allowRetry && state?.ready && !state.filled ? 'retry' : '';
+      const stable = action === previous;
+      previous = action;
+      return stable ? action : '';
+    }, Boolean, STRIPE_WAIT_MILLISECONDS, `${label} 尚未稳定选中`);
+  };
+  await choose();
+  if (await waitForSelection(true) === 'retry') {
+    const refreshed = await readStripeAddressControl(client, selector, '');
+    if (refreshed?.ready && refreshed.focused && !refreshed.filled) {
+      onStep(`${label} 选择被打断，重新选择当前州`);
+      await choose();
+    }
+    await waitForSelection(false);
+  }
   return 'typed';
 }
 
@@ -1316,12 +1450,12 @@ async function fillStripeBillingAddress(debugPort, row, onStep = () => {}) {
     await fillStripeAddressFieldIfEmpty(address, '#billingAddress-nameInput, input[name="name"]', row.billingName, {
       ...keyboardOptions,
       label: 'Full name',
-      onSkip: onStep,
+      onStep,
     });
     await fillStripeAddressFieldIfEmpty(address, '#billingAddress-addressLine1Input, input[name="addressLine1"]', row.billingAddressLine1, {
       ...keyboardOptions,
       label: 'Address line 1',
-      onSkip: onStep,
+      onStep,
     });
 
     onStep('等待 City、State、ZIP code 出现');
@@ -1330,7 +1464,7 @@ async function fillStripeBillingAddress(debugPort, row, onStep = () => {}) {
       await fillStripeAddressFieldIfEmpty(address, '#billingAddress-addressLine2Input, input[name="addressLine2"]', row.billingAddressLine2, {
         ...keyboardOptions,
         label: 'Address line 2',
-        onSkip: onStep,
+        onStep,
       });
     }
 
@@ -1338,7 +1472,7 @@ async function fillStripeBillingAddress(debugPort, row, onStep = () => {}) {
     await fillStripeAddressFieldIfEmpty(address, '#billingAddress-localityInput, input[name="locality"]', row.billingCity, {
       ...keyboardOptions,
       label: 'City',
-      onSkip: onStep,
+      onStep,
     });
     const fullStateName = stateName(row.billingState);
     onStep('选择 State；已有内容则跳过');
@@ -1354,7 +1488,7 @@ async function fillStripeBillingAddress(debugPort, row, onStep = () => {}) {
     await fillStripeAddressFieldIfEmpty(address, '#billingAddress-postalCodeInput, input[name="postalCode"]', row.billingPostalCode, {
       ...keyboardOptions,
       label: 'ZIP code',
-      onSkip: onStep,
+      onStep,
     });
     onStep('账单地址已就绪');
   } finally {
@@ -1738,7 +1872,7 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
     if (!entry.opened) {
       onStep('点击左下角头像，等待账号菜单');
       await mouseClick(homePage, entry.point);
-      await waitForSettingsTransition(menuOrSettings, async () => {
+      await waitForNavigationTransition(menuOrSettings, async () => {
         const state = await readPoint();
         if (!validPoint(state)) return false;
         await sleep(250);
@@ -1917,7 +2051,7 @@ async function configureAccountTwoFactor(page, context, onStep, onProgress) {
         await dispatchKey(securityPage, 'Tab', 'Tab', 9);
         if (!(await inputState())?.accepted) throw new Error('密码输入未被页面接受');
       },
-    }, onProgress, {verificationPassword:context.verificationPassword, mailAccess:context.row?.mailAccess});
+    }, onProgress, {verificationPassword:context.verificationPassword, mailAccess:context.row?.mailAccess, browserName:context.browserName});
   } catch {
     // 安全页可能包含 Key 或验证码，禁止传播原始页面异常到日志。
     return { twoFactorStatus: 'failed', twoFactorError: `${currentStep}未完成，请检查当前 Profile 页面与网络` };
@@ -2059,7 +2193,8 @@ async function fillLoginIfNeeded(page, row, onStatus, rechargeType, debugPort, i
       const kind = loginStateKind(state);
       if (kind === 'home') return;
       if (['email', 'password', 'manual', 'code'].includes(kind) && !notified.has(kind)) {
-        onStatus('ChatGPT 需要登录验证，请在 AdsPower 窗口手动完成密码/验证码或安全验证；本程序不读取密码');
+        const browserName = rechargeType === 'bit' ? '比特浏览器' : 'AdsPower';
+        onStatus(`ChatGPT 需要登录验证，请在 ${browserName} 窗口手动完成密码/验证码或安全验证；本程序不读取密码`);
         notified.add(kind);
       }
       await sleep(DOM_POLL_MILLISECONDS);
@@ -2108,7 +2243,7 @@ async function fillLoginIfNeeded(page, row, onStatus, rechargeType, debugPort, i
 }
 
 async function openChatGptAndPreparePayment(profile, row, product, selection, onStatus, onPlans, onStep, proofContext = {}) {
-  const page = await connectChatGptPage(profile.debugPort);
+  const page = await connectChatGptPage(profile.debugPort, {rechargeType:proofContext.rechargeType, onStep});
   try {
     await page.command('Page.enable');
     await page.command('Runtime.enable');
@@ -2133,7 +2268,7 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
       const navigation = await page.command('Page.navigate', { url: 'https://chatgpt.com/' });
       if (navigation?.errorText && (!adsMode || navigation.errorText !== 'net::ERR_ABORTED')) throw new Error(`返回 ChatGPT 首页失败：${navigation.errorText}`);
     } else {
-      onStep('AdsPower 当前已在 chatgpt.com 首页');
+      onStep(proofContext.rechargeType === 'bit' ? '比特浏览器当前已在 chatgpt.com 首页' : 'AdsPower 当前已在 chatgpt.com 首页');
     }
 
     onStep('等待 chatgpt.com 首页或登录入口加载完成');
@@ -2180,6 +2315,9 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
         timeoutMessage: `没有找到可点击的 ${entry.text}`,
         stabilityMilliseconds: 1000,
         scrollIntoView: entry.region !== 'top-right',
+        retryNavigation: proofContext.rechargeType === 'bit',
+        onStep,
+        retryMessage: '套餐页尚未打开，已重新定位并补点升级入口一次',
       },
       async () => { await prepare?.(); return readPricingModalState(page); },
       10000,
@@ -2283,43 +2421,53 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
 
 // 购买与独立补做共用附加动作；此函数不包含套餐、卡资料或支付提交逻辑。
 async function runPostPurchaseActions(page, profile, row, proofContext, onStep, onStatus) {
+  const browserName = proofContext.rechargeType === 'bit' ? '比特浏览器' : 'AdsPower';
   return await completePostPurchase(proofContext.additionalOptions,
       () => captureAccountBillingProof(page, { ...proofContext, debugPort: profile.debugPort }, onStep), onStep, {
         exportCpa: onProgress => exportCodexCredential(createCodexDriver({
-          manager:page, debugPort:profile.debugPort, isActive:proofContext.isActive, onStep, onVerification:onStatus,
+          manager:page, debugPort:profile.debugPort, isActive:proofContext.isActive, onStep, onVerification:onStatus, browserName,
           connectCdp, getTargets, evaluate, mouseClick, clearFocusedField, typeWithKeyboard, dispatchKey, sleep,
         }), row, onProgress),
         downloadInvoice: () => captureAccountInvoice(page, {debugPort:profile.debugPort}, onStep),
-        setupTwoFactor: onProgress => configureAccountTwoFactor(page, { ...proofContext, row, debugPort: profile.debugPort }, onStep, onProgress),
+        setupTwoFactor: onProgress => configureAccountTwoFactor(page, { ...proofContext, row, debugPort: profile.debugPort, browserName }, onStep, onProgress),
         onProgress: proofContext.onPostPurchaseProgress,
       });
 }
 
 const additionalFields = {screenshot:['screenshotUrl','screenshotError','screenshotStatus'], invoice:['invoiceFileName','invoiceError','invoiceStatus'], cpa:['cpaJson','cpaError','cpaStatus'], '2fa':['twoFactorKey','twoFactorError','twoFactorStatus']};
 
-export async function runAdditionalJob({jobId, row, option, options, paymentConfirmed = false, apiBase, apiKey, verificationPassword = '', onEvent = () => {}, registerRowControl = () => {}}) {
-  const selectedOptions=resolveAdditionalOptions(options ?? [option]);
+function fingerprintBrowser(rechargeType) {
+  // 只替换窗口启停和 ID 字段，连接 CDP 后走同一套充值与附加功能。
+  return rechargeType === 'bit'
+    ? {field:'bitBrowserId', name:'比特浏览器', start:startBitBrowserProfile, stop:stopBitBrowserProfile}
+    : {field:'adsPowerSerialNumber', name:'AdsPower', start:startAdsPowerProfile, stop:stopAdsPowerProfile};
+}
+
+export async function runAdditionalJob({jobId, row, option, options, rechargeType = 'ads', apiBase, apiKey, verificationPassword = '', onEvent = () => {}, registerRowControl = () => {}}) {
+  const selectedOptions=resolveAdditionalOptions(options ?? [option], rechargeType);
   if(!selectedOptions.length)throw new Error('至少选择一个附加功能');
   const label=selectedOptions.join(' + ');
   option=selectedOptions.length===1?selectedOptions[0]:undefined;
-  const serialNumber = String(row?.adsPowerSerialNumber || '').trim();
+  const browser = fingerprintBrowser(rechargeType);
+  const serialNumber = String(row?.[browser.field] || '').trim();
   if (!serialNumber || (selectedOptions.includes('cpa') && !row.email)) throw new Error('附加任务账号资料不完整');
   const index = row.__uiIndex;
   if (!Number.isInteger(index) || index < 0 || index >= 100) throw new Error('任务行号无效');
-  const prefix = `第 ${index + 1} 条 / AdsPower ${serialNumber}`;
+  const prefix = `第 ${index + 1} 条 / ${browser.name} ${serialNumber}`;
   let active = true;
   const deadline = Date.now() + ROW_TIMEOUT_MILLISECONDS;
   const controller = new AbortController();
   let page;
   let interruptionError;
   let loginFailure = '';
-  let currentStep = '启动 AdsPower';
+  let currentStep = `启动 ${browser.name}`;
+  let bitStartFailure = '';
   let result = initialPostPurchaseResult(selectedOptions);
   const fields = selectedOptions.flatMap(item=>additionalFields[item]);
   // 只发布本次选中的附加项，避免空默认值覆盖其他已取得的结果。
   const selected = () => Object.fromEntries(fields.map(key => [key, result[key]]));
-  const emit = payload => { if (active) onEvent({index, option, additionalOptions:selectedOptions, paymentConfirmed, purchase:false, ...payload}); };
-  const stop = () => stopAdsPowerProfile({serialNumber, apiBase, apiKey}).catch(() => {});
+  const emit = payload => { if (active) onEvent({index, option, additionalOptions:selectedOptions, paymentConfirmed:false, purchase:false, ...payload}); };
+  const stop = () => browser.stop({serialNumber, apiBase, apiKey}).catch(() => {});
   const step = message => { currentStep = message; emit({type:'step_started', message:`${prefix}：${message}`}); };
   const interruption = createRowInterruption({index, deadline, controller, registerRowControl, onInterrupt:error => {
     interruptionError = error;
@@ -2329,15 +2477,18 @@ export async function runAdditionalJob({jobId, row, option, options, paymentConf
   emit({type:'additional_started', ...selected(), message:`${prefix}：执行所选附加功能：${label}`});
   const work = runWithTaskBudget(async () => {
     assertTaskActive();
-    const profile = await startAdsPowerProfile({serialNumber, apiBase, apiKey, signal:controller.signal});
+    const profile = await browser.start({serialNumber, apiBase, apiKey, signal:controller.signal}).catch(error => {
+      if (rechargeType === 'bit') bitStartFailure = error.message;
+      throw error;
+    });
     if (!active) { await stop(); throw new Error(ROW_TIMEOUT_MESSAGE); }
-    page = await connectChatGptPage(profile.debugPort, {preferHome:true});
+    page = await connectChatGptPage(profile.debugPort, {preferHome:true, rechargeType, onStep:step});
     if (!active) { page.close(); throw new Error(ROW_TIMEOUT_MESSAGE); }
     await page.command('Page.enable');
     await page.command('Runtime.enable');
     await readAdsPowerLoginState(page);
     return runPostPurchaseActions(page, profile, row, {
-      jobId, index, verificationPassword, additionalOptions:selectedOptions, isActive:() => active && Date.now() < deadline,
+      jobId, index, rechargeType, verificationPassword, additionalOptions:selectedOptions, isActive:() => active && Date.now() < deadline,
       onPostPurchaseProgress: patch => {
         if (!active) return;
         result = {...result, ...patch};
@@ -2349,7 +2500,7 @@ export async function runAdditionalJob({jobId, row, option, options, paymentConf
     result = await Promise.race([work, interruption.wait]);
   } catch (error) {
     if (isLoggedOutError(error)) loginFailure = error.message;
-    const reason = interruptionError?.message || loginFailure || '浏览器未就绪或连接中断，请单独重试';
+    const reason = interruptionError?.message || loginFailure || bitStartFailure || '浏览器未就绪或连接中断，请单独重试';
     const pending=selectedOptions.filter(item=>result[`${item==='2fa'?'twoFactor':item}Status`]==='pending');
     result = interruptedPostPurchaseResult(result, reason);
     for(const item of pending)result[`${item==='2fa'?'twoFactor':item}Error`]=`${currentStep}未完成：${reason}`;
@@ -2363,31 +2514,32 @@ export async function runAdditionalJob({jobId, row, option, options, paymentConf
   const proof = selected();
   const additionalStatus=interruptionError?.code==='ROW_STOPPED'?'cancelled':fields.some(key=>key.endsWith('Error')&&proof[key])?'failed':'completed';
   const summary = additionalStatus === 'completed' ? '已完成' : loginFailure || '有未完成项，请查看附加结果';
-  onEvent({type:'additional_finished', index, option, additionalOptions:selectedOptions, paymentConfirmed, purchase:false, additionalStatus, ...proof,
-    message:`${prefix}：${label} ${summary}${paymentConfirmed?'；付款成功状态保留':''}`});
-  return [{index, paymentConfirmed, additionalStatus, ...proof}];
+  onEvent({type:'additional_finished', index, option, additionalOptions:selectedOptions, paymentConfirmed:false, purchase:false, additionalStatus, ...proof,
+    message:`${prefix}：${label} ${summary}`});
+  return [{index, paymentConfirmed:false, additionalStatus, ...proof}];
 }
 
-export async function runAdditionalBatch({rows, additionalOptions, concurrency=1, shouldStop=()=>false, isPaid=()=>false, ...common}) {
-  const options=resolveAdditionalOptions(additionalOptions);
+export async function runAdditionalBatch({rows, additionalOptions, concurrency=1, shouldStop=()=>false, rechargeType='ads', ...common}) {
+  const options=resolveAdditionalOptions(additionalOptions, rechargeType);
+  const {field, name} = fingerprintBrowser(rechargeType);
   if(!options.length)throw new Error('至少选择一个附加功能');
   const bounded=Math.max(1,Math.min(10,Math.floor(Number(concurrency)||1)));
   // 每行只启动一次 Profile，所有所选附加功能共用该行 10 分钟；从不进入购买状态机。
   const results=await runWithConcurrency(rows,bounded,async(row,index)=>{
-    const clean={adsPowerSerialNumber:row.adsPowerSerialNumber,email:row.email,__uiIndex:row.__uiIndex??index,
+    const clean={[field]:row[field],email:row.email,__uiIndex:row.__uiIndex??index,
       ...(options.includes('2fa')&&row.mailAccess?{mailAccess:row.mailAccess}:{})};
-    try{return (await runAdditionalJob({...common,row:clean,options,paymentConfirmed:isPaid(clean.adsPowerSerialNumber)}))[0];}
+    try{return (await runAdditionalJob({...common,rechargeType,row:clean,options}))[0];}
     catch{
       const proof=interruptedPostPurchaseResult(initialPostPurchaseResult(options),'附加任务校验或启动失败');
       const selected=Object.fromEntries(options.flatMap(item=>additionalFields[item]).map(key=>[key,proof[key]]));
-      common.onEvent?.({type:'additional_finished',index:clean.__uiIndex,additionalOptions:options,purchase:false,paymentConfirmed:isPaid(clean.adsPowerSerialNumber),additionalStatus:'failed',...selected,message:`第 ${clean.__uiIndex+1} 条 / AdsPower ${clean.adsPowerSerialNumber}：附加任务校验或启动失败`});
+      common.onEvent?.({type:'additional_finished',index:clean.__uiIndex,additionalOptions:options,purchase:false,paymentConfirmed:false,additionalStatus:'failed',...selected,message:`第 ${clean.__uiIndex+1} 条 / ${name} ${clean[field]}：附加任务校验或启动失败`});
       return{index:clean.__uiIndex,additionalStatus:'failed',...selected};
     }
   },shouldStop);
   for(let index=0;index<rows.length;index++)if(!results[index]){
     const uiIndex=rows[index].__uiIndex??index;
     results[index]={index:uiIndex,status:'cancelled'};
-    common.onEvent?.({type:'row_cancelled',index:uiIndex,purchase:false,message:`第 ${uiIndex+1} 条 / AdsPower ${rows[index].adsPowerSerialNumber}：排队任务已终止，未开始执行`});
+    common.onEvent?.({type:'row_cancelled',index:uiIndex,purchase:false,message:`第 ${uiIndex+1} 条 / ${name} ${rows[index][field]}：排队任务已终止，未开始执行`});
   }
   return results;
 }
@@ -2422,9 +2574,10 @@ async function runWithConcurrency(rows, concurrency, worker, shouldStop = () => 
 }
 
 function validatePaymentRow(row, rechargeType) {
+  const profileField = rechargeType === 'bit' ? 'bitBrowserId' : 'adsPowerSerialNumber';
   const requiredFields = rechargeType === 'google-incognito'
     ? ['email', 'password', 'cardNumber', 'expires_at', 'cvv']
-    : ['adsPowerSerialNumber', 'email', 'cardNumber', 'expires_at', 'cvv'];
+    : [profileField, 'email', 'cardNumber', 'expires_at', 'cvv'];
   const missingFields = requiredFields.filter((field) => !String(row[field] || '').trim());
   if (missingFields.length) throw new Error(`当前任务缺少字段：${missingFields.join('、')}`);
   if (rechargeType === 'google-incognito' && !String(row.mailAccess || '').trim()) throw new Error('当前任务缺少 mailAccess');
@@ -2452,13 +2605,15 @@ export async function runUpgradeJob({
   if (!PRODUCTS.includes(product)) throw new Error(`不支持的 GPT 产品：${product}`);
   const selection = resolveProSelection({ rechargeType, planAmount, multiplier });
   const selectedOptions = resolveAdditionalOptions(additionalOptions, rechargeType);
-  if (!['ads', 'google-incognito'].includes(rechargeType)) throw new Error(`不支持的充值类型：${rechargeType}`);
+  if (!['ads', 'bit', 'google-incognito'].includes(rechargeType)) throw new Error(`不支持的充值类型：${rechargeType}`);
+  const incognito = rechargeType === 'google-incognito';
+  const browser = fingerprintBrowser(rechargeType);
 
   const boundedConcurrency = Math.max(1, Math.min(10, Number(concurrency) || 1));
   const results = await runWithConcurrency(rows, boundedConcurrency, async (row, index) => {
-    const serialNumber = String(row.adsPowerSerialNumber || '').trim();
+    const serialNumber = String(row[browser.field] || '').trim();
     const uiIndex = Number.isInteger(row.__uiIndex) ? row.__uiIndex : index;
-    const prefix = `第 ${uiIndex + 1} 条 / ${rechargeType === 'google-incognito' ? '谷歌无痕模式' : `AdsPower ${serialNumber}`}`;
+    const prefix = `第 ${uiIndex + 1} 条 / ${incognito ? '谷歌无痕模式' : `${browser.name} ${serialNumber}`}`;
     let profile;
     let currentStep = '任务校验';
     let active = true;
@@ -2468,9 +2623,9 @@ export async function runUpgradeJob({
     let paymentSubmitted = false;
     let paymentConfirmed = false;
     let postPurchaseResult = initialPostPurchaseResult(selectedOptions);
-    const stopBrowser = () => rechargeType === 'google-incognito'
+    const stopBrowser = () => incognito
       ? stopGoogleIncognitoBrowser(profile)
-      : stopAdsPowerProfile({ serialNumber, apiBase, apiKey }).catch(() => {});
+      : browser.stop({ serialNumber, apiBase, apiKey }).catch(() => {});
     const emit = (payload) => {
       if (!active) return;
       onEvent(payload);
@@ -2479,14 +2634,14 @@ export async function runUpgradeJob({
     const runRow = async () => {
       // 卡、账号和账单地址始终来自同一任务行，禁止跨行借用。
       validatePaymentRow(row, rechargeType);
-      currentStep = rechargeType === 'google-incognito' ? '启动谷歌无痕浏览器' : '启动 AdsPower';
+      currentStep = incognito ? '启动谷歌无痕浏览器' : `启动 ${browser.name}`;
       emit({ type: 'row_started', index: uiIndex, subscriptionType: `${product} / ${selection.label}`, additionalOptions: selectedOptions, message: `${prefix}：${currentStep}` });
       assertTaskActive();
-      profile = rechargeType === 'google-incognito'
+      profile = incognito
         ? await startGoogleIncognitoBrowser()
-        : await startAdsPowerProfile({ serialNumber, apiBase, apiKey, signal:controller.signal });
+        : await browser.start({ serialNumber, apiBase, apiKey, signal:controller.signal });
       if (!active) { await stopBrowser(); throw new Error(ROW_TIMEOUT_MESSAGE); }
-      emit({ type: 'browser_started', index: uiIndex, message: `${prefix}：已打开${rechargeType === 'google-incognito' ? '谷歌无痕浏览器' : 'AdsPower'}，进入 chatgpt.com` });
+      emit({ type: 'browser_started', index: uiIndex, message: `${prefix}：已打开${incognito ? '谷歌无痕浏览器' : browser.name}，进入 chatgpt.com` });
 
       const proof = await openChatGptAndPreparePayment(profile, row, product, selection, (message) => {
         emit({ type: 'login_verification_required', index: uiIndex, message: `${prefix}：${message}` });
@@ -2570,9 +2725,9 @@ export async function runUpgradeJob({
   for (let index = 0; index < rows.length; index += 1) {
     if (results[index]) continue;
     const row = rows[index];
-    const serialNumber = String(row.adsPowerSerialNumber || '').trim();
+    const serialNumber = String(row[browser.field] || '').trim();
     const uiIndex = Number.isInteger(row.__uiIndex) ? row.__uiIndex : index;
-    const prefix = `第 ${uiIndex + 1} 条 / ${rechargeType === 'google-incognito' ? '谷歌无痕模式' : `AdsPower ${serialNumber}`}`;
+    const prefix = `第 ${uiIndex + 1} 条 / ${incognito ? '谷歌无痕模式' : `${browser.name} ${serialNumber}`}`;
     results[index] = { index: uiIndex, serialNumber, status: 'cancelled' };
     onEvent({ type: 'row_cancelled', index: uiIndex, message: `${prefix}：排队任务已终止，未开始执行` });
   }

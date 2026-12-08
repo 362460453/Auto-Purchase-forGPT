@@ -10,14 +10,14 @@
   <main class="shell">
     <header>
       <h1>批量升级 GPT</h1>
-      <div class="header-actions"><span>LOCAL ONLY</span><button id="settings-open" class="settings-button" type="button">设置</button></div>
+      <div class="header-actions"><span>仅本机使用</span><button id="settings-open" class="settings-button" type="button">设置</button></div>
     </header>
     <section class="panel">
       <div class="choices">
         <label class="file-control" for="csv-file">任务文件<input id="csv-file" type="file" accept=".csv,text/csv"></label>
         <a id="download-template" href="#">下载模板</a>
         <label class="concurrency" for="concurrency">并发数<input id="concurrency" type="number" min="1" max="10" value="1"></label>
-        <label>充值类型<select id="recharge-type"><option value="ads" selected>AdsPower</option><option value="google-incognito">谷歌无痕模式</option></select></label>
+        <label>使用浏览器<select id="recharge-type"><option value="ads" selected>AdsPower</option><option value="bit">比特浏览器</option><option value="google-incognito">谷歌无痕模式</option></select></label>
         <label>个人版套餐<select id="product" disabled><option selected>Pro</option></select></label>
         <fieldset id="ads-plan-options"><legend>Pro 月费（美元）</legend><label><input type="radio" name="planAmount" value="100"> $100 / 月</label><label><input type="radio" name="planAmount" value="200" checked> $200 / 月</label><label><input type="radio" name="planAmount" value="500"> $500 / 月</label></fieldset>
         <fieldset id="incognito-plan-options" hidden><legend>倍率</legend><label><input type="radio" name="multiplier" value="20x" checked> 20 倍</label><label><input type="radio" name="multiplier" value="5x"> 5 倍</label></fieldset>
@@ -34,18 +34,29 @@
       </fieldset>
       <div id="discovered-plans" class="discovered-plans" hidden></div>
       <div id="validation" class="validation" hidden></div>
-      <div id="task-list" class="task-list" hidden><div class="list-head"><h2>已导入任务</h2><div class="export-actions"><span id="task-count"></span><button id="export-results" class="secondary" type="button" disabled>导出 Excel</button></div></div><div id="task-table-wrap" class="table-wrap"><table><thead><tr><th>AdsPower 编号</th><th>邮箱</th><th id="password-heading" hidden>密码</th><th>银行卡</th><th>有效期</th><th>CVV</th><th>Billing 地址</th><th>状态</th><th>2FA 状态</th><th>CPA 状态</th><th>发票状态</th><th>失败原因</th><th>操作</th><th>复制</th><th>截图</th></tr></thead><tbody id="task-body"></tbody></table></div>
+      <div id="task-list" class="task-list" hidden><div class="list-head"><h2>已导入任务</h2><div class="export-actions"><span id="task-count"></span><button id="export-results" class="secondary" type="button" disabled>导出 Excel</button></div></div><div id="task-table-wrap" class="table-wrap"><table><thead><tr><th id="profile-heading">AdsPower 编号</th><th>邮箱</th><th id="password-heading" hidden>密码</th><th>银行卡</th><th>有效期</th><th>CVV</th><th>Billing 地址</th><th>状态</th><th>2FA 状态</th><th>CPA 状态</th><th>发票状态</th><th>失败原因</th><th>操作</th><th>复制</th><th>截图</th></tr></thead><tbody id="task-body"></tbody></table></div>
         <input id="task-horizontal-scroll" type="range" min="0" max="0" value="0" disabled aria-label="左右滚动任务列表" aria-controls="task-table-wrap">
       </div>
       <div class="main-actions"><button id="start" disabled>启动所选任务 <span>↗</span></button><button id="retry-failed" class="secondary-action" disabled>重试</button><button id="stop-all" class="secondary-action" type="button" title="只停止未开始的排队任务；正在执行的行可点终止本行" disabled>停止排队</button></div>
       <div id="activity" role="status"></div>
       <section class="activity"><div class="list-head"><h2>最近任务</h2><button id="refresh-history" type="button" class="secondary">刷新</button></div><div id="recent-jobs" class="recent-jobs">正在读取任务历史…</div></section>
     </section>
-    <footer>AdsPower CSV 前五列不变，可选 F 列 mailAccess 用于 2FA 邮箱验证，不读取密码；谷歌无痕模式保留密码及 mailAccess · Billing 地址按所选州生成 · 拒付只结束当前任务</footer>
+    <footer>先选择浏览器，再下载对应模板。比特浏览器的 bitBrowserId 可填窗口 ID 或序号，留空则按邮箱匹配。</footer>
   </main>
   <div id="reason-zoom" class="reason-zoom" role="dialog" aria-label="失败原因" hidden><div class="reason-actions"><strong>失败原因</strong><button id="copy-reason" type="button" class="secondary">复制全文</button></div><div id="reason-text"></div><div id="reason-copy-status" role="status"></div></div>
   <div id="screenshot-zoom" class="screenshot-zoom" hidden><img alt="Billing 截图"></div>
-  <dialog id="settings-dialog"><form method="dialog" id="settings-form"><div class="dialog-head"><h2>本地设置</h2><button type="submit" class="dialog-close" aria-label="关闭">×</button></div><label>AdsPower 地址<input id="adspower-api-base" type="url" placeholder="http://127.0.0.1:50325" required></label><label>API-Key<input id="adspower-api-key" type="text" autocomplete="off" placeholder="请输入 API-Key" required></label><label>2FA 身份验证密码<input id="verification-password" type="text" autocomplete="off" maxlength="1024" placeholder="填写账号现有密码；留空则人工验证"></label><p class="dialog-note">密码仅用于启用 2FA 前的身份验证，保存在当前浏览器；不写入日志或导出 Excel。AdsPower 配置保存在当前浏览器本地。AdsPower CSV 前五列不变，可选 F 列 mailAccess；2FA 邮箱验证优先使用本行 mailAccess，不需要导入密码；导入时按所选州为每条任务生成 Billing 地址。地址内容不会写入执行日志。</p><div class="dialog-actions"><button id="settings-cancel" type="button" class="secondary">取消</button><button type="submit">保存设置</button></div></form></dialog>
+  <dialog id="settings-dialog">
+    <form method="dialog" id="settings-form">
+      <div class="dialog-head"><h2>本地设置</h2><button type="submit" class="dialog-close" aria-label="关闭">×</button></div>
+      <label>AdsPower 本地接口地址<input id="adspower-api-base" type="url" placeholder="http://127.0.0.1:50325" required></label>
+      <label>AdsPower 接口密钥<input id="adspower-api-key" type="text" autocomplete="off" placeholder="请输入 AdsPower 接口密钥"></label>
+      <label>比特浏览器本地接口地址<input id="bitbrowser-api-base" type="url" placeholder="http://127.0.0.1:54345"></label>
+      <label>比特浏览器接口密钥<input id="bitbrowser-api-key" type="text" autocomplete="off" placeholder="填写 x-api-key 对应的值"></label>
+      <label>2FA 身份验证密码<input id="verification-password" type="text" autocomplete="off" maxlength="1024" placeholder="填写账号现有密码；留空则人工验证"></label>
+      <p class="dialog-note">浏览器配置和身份验证密码保存在当前浏览器。2FA 邮箱验证优先使用导入文件本行的 mailAccess。</p>
+      <div class="dialog-actions"><button id="settings-cancel" type="button" class="secondary">取消</button><button type="submit">保存设置</button></div>
+    </form>
+  </dialog>
   <script type="module" src="/task-scroll.js"></script>
   <script type="module" src="/app.js"></script>
 </body>

@@ -175,10 +175,10 @@ export async function exportCodexCredential(driver, row, onProgress = () => {}) 
         }
       }
       if (state.stage === 'phone_required') throw new CodexAuthorizationError('Codex 要求添加手机号，已终止 CPA 授权');
-      // AdsPower 不再读取密码；即使旧客户端传入密码，也只等待用户在授权页手动完成登录。
+      // 指纹浏览器不读取密码；即使旧客户端传入密码，也只等待用户在授权页手动完成登录。
       if (['password', 'verification', 'identity_required'].includes(state.stage)) {
         if (!verificationNotified) {
-          driver.onVerification('CPA 授权需要人工完成密码/邮箱验证码/MFA/CAPTCHA 或核对账号，请在 AdsPower 窗口处理');
+          driver.onVerification(`CPA 授权需要人工完成密码/邮箱验证码/MFA/CAPTCHA 或核对账号，请在 ${driver.browserName || 'AdsPower'} 窗口处理`);
           verificationNotified = true;
         }
       } else if (['account', 'another_account', 'email', 'consent'].includes(state.stage) && !submitted.has(state.stage)) {

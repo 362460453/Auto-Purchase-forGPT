@@ -18,7 +18,7 @@ export function inspectLoginInput(stage, expected) {
 }
 
 // 复用项目的 CDP 输入方式；只管理当前任务自己创建的授权标签，不读取其他标签的回调。
-export function createCodexDriver({ manager, debugPort, isActive, onStep, onVerification,
+export function createCodexDriver({ manager, debugPort, isActive, onStep, onVerification, browserName = 'AdsPower',
   connectCdp, getTargets, evaluate, mouseClick, clearFocusedField, typeWithKeyboard, dispatchKey, sleep }) {
   let page;
   let rawPage;
@@ -38,13 +38,13 @@ export function createCodexDriver({ manager, debugPort, isActive, onStep, onVeri
       .catch(() => ({stage:'loading'}));
   };
   return {
-    isActive: () => !closed && isActive(), now:Date.now, sleep, onStep, onVerification, read,
+    isActive: () => !closed && isActive(), now:Date.now, sleep, onStep, onVerification, read, browserName,
     async open(flow, receive) {
       check();
       onStep('CPA：创建独立授权标签');
       let created;
       try { created = await manager.command('Target.createTarget', {url:'about:blank'}); }
-      catch { throw new CodexAuthorizationError('CPA 创建授权标签失败，AdsPower 已启动但 CDP 未能新建页面'); }
+      catch { throw new CodexAuthorizationError(`CPA 创建授权标签失败，${browserName} 已启动但 CDP 未能新建页面`); }
       if (!created?.targetId) throw new CodexAuthorizationError('CPA 新建授权标签未返回标识');
       targetId = created.targetId;
       flow.targetId = targetId;

@@ -107,7 +107,7 @@ export function inspectAuthenticator(action = 'state') {
     invalid: errors.some(node => node.getAttribute('aria-invalid') === 'true' || /invalid|incorrect|expired/i.test(label(node))) };
 }
 
-export async function configureAuthenticator(driver, onProgress = () => {}, {verificationPassword = '', mailAccess = ''} = {}) {
+export async function configureAuthenticator(driver, onProgress = () => {}, {verificationPassword = '', mailAccess = '', browserName = 'AdsPower'} = {}) {
   class SetupError extends Error {}
   let secret = '';
   let stage = '打开 Authenticator app';
@@ -155,7 +155,7 @@ export async function configureAuthenticator(driver, onProgress = () => {}, {ver
           continue;
         }
         if (passwordAttempted && value.invalid) throw new SetupError('密码验证被拒绝，请检查设置中的密码');
-        if (!verificationPending) driver.onStep('2FA：请在当前 AdsPower 窗口完成人工身份验证，完成后自动继续');
+        if (!verificationPending) driver.onStep(`2FA：请在当前 ${browserName} 窗口完成人工身份验证，完成后自动继续`);
         verificationPending = true;
       } else if (verificationPending && ['disabled', 'enabled', 'intro', 'setup', 'verify'].includes(value?.stage)) {
         verificationPending = false;

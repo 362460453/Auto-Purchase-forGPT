@@ -4,7 +4,7 @@ export function resolveAdditionalOptions(value, rechargeType = 'ads') {
   if (!Array.isArray(value)) throw new Error('附加选项必须为数组');
   for (const option of value) {
     if (!['screenshot', 'invoice', 'cpa', '2fa'].includes(option)) throw new Error('不支持的附加选项');
-    if (['invoice', 'cpa', '2fa'].includes(option) && rechargeType !== 'ads') throw new Error('下载发票 / CPA / 2FA 附加选项当前仅支持 AdsPower 模式');
+    if (['invoice', 'cpa', '2fa'].includes(option) && !['ads', 'bit'].includes(rechargeType)) throw new Error('下载发票 / CPA / 2FA 附加选项仅支持指纹浏览器');
   }
   return [...new Set(value)];
 }

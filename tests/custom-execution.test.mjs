@@ -53,23 +53,33 @@ test('批量附加任务可终止本行并继续下一行，停止排队不会�
 test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加不要求付款记录、不接收卡资料',async()=>{
  let server=(await readFile(new URL('../server.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'').replace("fileURLToPath(new URL('.', import.meta.url))","'/tmp/fixture'");
  const calls=[];const c=vm.createContext({...path,createTaskHistory,createPaidProfiles,createJobResults,resolveProSelection,resolveAdditionalOptions,process:{env:{},on(){}},crypto:{randomUUID},readdir:async()=>[],mkdir:async()=>{},appendFile:async()=>{},http:{createServer:()=>({listen(){}})},console,
+  resolveBitBrowserWindowIds:async (ids,{apiBase,apiKey},emails)=>{
+    assert.equal(apiBase,'http://127.0.0.1:54345');assert.equal(apiKey,'fixture-bit');
+    return ids.map((id,index)=>{
+      if (id) return id==='3'?'fixture-3':id;
+      if (emails[index] === 'lookup@example.invalid') return 'fixture-email';
+      throw Error('邮箱未匹配到唯一窗口');
+    });
+  },
   runUpgradeJob:async input=>{calls.push({kind:'purchase',input});return[];},runAdditionalJob:async input=>{calls.push({kind:'single',input});return[];},runAdditionalBatch:async input=>{calls.push({kind:'additional',input});return[];}});
- await vm.runInContext(`(async()=>{${server}\nglobalThis.handle=handleRequest;globalThis.markPaid=serial=>paidProfiles.capture({type:'row_payment_confirmed',serialNumber:serial});globalThis.markReview=serial=>paidProfiles.capture({type:'row_cancelled',serialNumber:serial,paymentReviewRequired:true});})()`,c);
+ await vm.runInContext(`(async()=>{${server}\nglobalThis.handle=handleRequest;globalThis.markPaid=(serial,rechargeType)=>paidProfiles.capture({type:'row_payment_confirmed',serialNumber:serial,rechargeType});globalThis.markReview=serial=>paidProfiles.capture({type:'row_cancelled',serialNumber:serial,paymentReviewRequired:true});})()`,c);
  async function request(input,url='/api/jobs'){
   let code,body;const req={method:'POST',url,headers:{},async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify(input));}};
   await c.handle(req,{writeHead:n=>code=n,end:text=>body=JSON.parse(text)});await new Promise(r=>setImmediate(r));return{code,body};
  }
  const row={adsPowerSerialNumber:'unrecorded',email:'fixture@example.invalid',__uiIndex:7,cardNumber:'DO-NOT-PASS',billingAddressLine1:'DO-NOT-PASS'};
  assert.equal((await request({rows:[row],purchase:false,additionalOptions:['screenshot','invoice'],planAmount:'invalid'})).code,202);
- const addons=calls.at(-1);assert.equal(addons.kind,'additional');assert.deepEqual(Object.keys(addons.input.rows[0]),['adsPowerSerialNumber','email','__uiIndex']);assert.equal(addons.input.isPaid('unrecorded'),false);
+ const addons=calls.at(-1);assert.equal(addons.kind,'additional');assert.deepEqual(Object.keys(addons.input.rows[0]),['adsPowerSerialNumber','email','__uiIndex']);
  assert.equal((await request({rows:[row],purchase:true,additionalOptions:[]})).code,202);assert.equal(calls.at(-1).kind,'purchase');
  assert.equal((await request({rows:[row],additionalOptions:['invoice']})).code,202);assert.equal(calls.at(-1).kind,'purchase');
  assert.equal((await request({rows:[row],purchase:false,additionalOptions:[]})).code,400);
  assert.equal((await request({rows:[row],purchase:'false',additionalOptions:[]})).code,400);
  c.markReview('review');assert.equal((await request({rows:[{...row,adsPowerSerialNumber:'review'}],purchase:true,additionalOptions:[]})).code,202);assert.equal(calls.at(-1).kind,'purchase');
- c.markPaid('paid');assert.equal((await request({rows:[{...row,adsPowerSerialNumber:'paid'}],purchase:true,additionalOptions:[]})).code,400);
+ c.markPaid('paid');assert.equal((await request({rows:[{...row,adsPowerSerialNumber:'paid'}],purchase:true,additionalOptions:[]})).code,202);
+ assert.equal(calls.at(-1).kind,'purchase');
  assert.equal((await request({rows:[{...row,adsPowerSerialNumber:'paid'}],purchase:false,additionalOptions:['screenshot']})).code,202);
- assert.equal((await request({row,option:'screenshot'},'/api/jobs/additional')).code,202);assert.equal(calls.at(-1).input.paymentConfirmed,false);
+ assert.equal((await request({row:{...row,adsPowerSerialNumber:'paid'},option:'screenshot'},'/api/jobs/additional')).code,202);
+ assert.equal(calls.at(-1).input.paymentConfirmed,undefined);
  for(const mode of ['single','additional','purchase']){
   const input=mode==='single'?{row,option:'2fa'}:{rows:[row],purchase:mode==='purchase',additionalOptions:['2fa']};
   assert.equal((await request({...input,verificationPassword:'fixture-password'},mode==='single'?'/api/jobs/additional':'/api/jobs')).code,202);
@@ -89,6 +99,34 @@ test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加
   assert.equal(calls.at(-1).input.rows[0].mailAccess,undefined);
  }
  assert.equal((await request({row:{...row,mailAccess:{}},option:'2fa'},'/api/jobs/additional')).code,400);
+ const bitRow = {bitBrowserId:'paid',email:row.email,__uiIndex:7,cardNumber:'fixture-card'};
+ const bitSettings = {rechargeType:'bit',apiBase:'http://127.0.0.1:54345',apiKey:'fixture-bit'};
+ assert.equal((await request({...bitSettings,rows:[bitRow],purchase:true,additionalOptions:[]})).code,202);
+ assert.equal(calls.at(-1).input.rechargeType,'bit');
+ assert.equal(calls.at(-1).input.apiKey,'fixture-bit');
+ assert.equal((await request({...bitSettings,rows:[row],purchase:true,additionalOptions:[]})).code,400);
+ assert.equal((await request({...bitSettings,rows:[bitRow],purchase:false,additionalOptions:['invoice']})).code,202);
+ assert.deepEqual(Object.keys(calls.at(-1).input.rows[0]),['bitBrowserId','email','__uiIndex']);
+ assert.equal(calls.at(-1).input.isPaid,undefined);
+ assert.equal((await request({...bitSettings,row:bitRow,option:'screenshot'},'/api/jobs/additional')).code,202);
+ assert.deepEqual(Object.keys(calls.at(-1).input.row),['bitBrowserId','email','__uiIndex']);
+ const sequenceRow={...bitRow,bitBrowserId:'3'};
+ assert.equal((await request({...bitSettings,rows:[sequenceRow],purchase:true,additionalOptions:[]})).code,202);
+ assert.equal(calls.at(-1).input.rows[0].bitBrowserId,'fixture-3');
+ assert.equal((await request({...bitSettings,rows:[sequenceRow],purchase:false,additionalOptions:['screenshot']})).code,202);
+ assert.equal(calls.at(-1).input.rows[0].bitBrowserId,'fixture-3');
+ assert.equal((await request({...bitSettings,row:sequenceRow,option:'screenshot'},'/api/jobs/additional')).code,202);
+ assert.equal(calls.at(-1).input.row.bitBrowserId,'fixture-3');
+ assert.equal((await request({...bitSettings,rows:[sequenceRow,{...bitRow,__uiIndex:8,bitBrowserId:'fixture-3'}],additionalOptions:[]})).code,400);
+ const accountRow={email:'lookup@example.invalid',__uiIndex:7,cardNumber:'fixture-card'};
+ assert.equal((await request({...bitSettings,rows:[accountRow],purchase:true,additionalOptions:[]})).code,202);
+ assert.equal(calls.at(-1).input.rows[0].bitBrowserId,'fixture-email');
+ assert.equal((await request({...bitSettings,row:accountRow,option:'screenshot'},'/api/jobs/additional')).code,202);
+ assert.equal(calls.at(-1).input.row.bitBrowserId,'fixture-email');
+ assert.equal((await request({...bitSettings,rows:[accountRow,{...accountRow,__uiIndex:8,bitBrowserId:'fixture-email'}]})).code,400);
+ c.markPaid('bit-completed','bit');
+ assert.equal((await request({...bitSettings,rows:[{...bitRow,bitBrowserId:'bit-completed'}]})).code,202);
+ assert.equal((await request({rows:[{...row,adsPowerSerialNumber:'bit-completed'}]})).code,202);
 });
 
 test('并发 2FA 将 mailAccess 固定在本行，不跨行复用，也不进入事件',async()=>{
@@ -97,4 +135,39 @@ test('并发 2FA 将 mailAccess 固定在本行，不跨行复用，也不进入
  await f.c.runAdditionalBatch({...f.common,rows:[7,9].map(index=>({adsPowerSerialNumber:String(index),__uiIndex:index,email:`fixture${index}@example.invalid`,mailAccess:`fixture${index}@example.invalid----PRIVATE-${index}`})),additionalOptions:['2fa'],concurrency:2});
  assert.equal(seen.length,2);for(const row of seen)assert.equal(row.mailAccess,`${row.email}----PRIVATE-${row.__uiIndex}`);
  assert.ok(!JSON.stringify(f.events).includes('PRIVATE-'));
+});
+
+test('比特窗口复用现有充值回调和附加动作，窗口启停只调用比特接口', async () => {
+  const calls = [];
+  const f = fixture({resolveProSelection, startBitBrowserProfile:async ({serialNumber}) => {
+    calls.push(['open',serialNumber]);
+    return {debugPort:'51025'};
+  }, stopBitBrowserProfile:async ({serialNumber}) => { calls.push(['close',serialNumber]); }});
+  f.c.openChatGptAndPreparePayment = async (profile, row, _product, selection, _status, _plans, _step, proof) => {
+    assert.equal(profile.debugPort,'51025');
+    assert.equal(row.bitBrowserId,'bit-purchase');
+    assert.equal(selection.amount,'500');
+    assert.equal(proof.rechargeType,'bit');
+    proof.onPaymentConfirmed();
+    return {screenshotStatus:'completed',screenshotUrl:'/fixture.png'};
+  };
+  f.c.runPostPurchaseActions = async (_page, profile, row) => {
+    assert.equal(profile.debugPort,'51025');
+    assert.equal(row.bitBrowserId,'bit-extras');
+    assert.equal('cardNumber' in row,false);
+    return {invoiceStatus:'completed',invoiceFileName:'fixture.pdf'};
+  };
+  const input = {...f.common,rechargeType:'bit'};
+  const [purchase] = await f.c.runUpgradeJob({...input,planAmount:'500',additionalOptions:['screenshot'],rows:[
+    {__uiIndex:3,bitBrowserId:'bit-purchase',email:'fixture@example.invalid',cardNumber:'fixture',expires_at:'0931',cvv:'fixture'},
+  ]});
+  assert.equal(purchase.status,'succeeded');
+  assert.ok(f.events.some(event => event.type === 'row_payment_confirmed' && event.message.includes('比特浏览器 bit-purchase')));
+  const [extra] = await f.c.runAdditionalBatch({...input,additionalOptions:['invoice'],rows:[
+    {__uiIndex:9,bitBrowserId:'bit-extras',email:'fixture@example.invalid',cardNumber:'not-for-extras'},
+  ]});
+  assert.equal(extra.invoiceStatus,'completed');
+  assert.deepEqual(calls,[['open','bit-purchase'],['close','bit-purchase'],['open','bit-extras'],['close','bit-extras']]);
+  assert.deepEqual(f.starts,[]);
+  assert.deepEqual(f.stops,[]);
 });
