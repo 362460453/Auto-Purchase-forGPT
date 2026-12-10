@@ -61,6 +61,7 @@ test('升级入口兼容新版 /plans 和旧 #pricing，加载中及非套餐页
   assert.equal(inspect('/#pricing', 'Pro Frontier intelligence Upgrade to Pro'), true);
   assert.equal(inspect('/#pricing', 'Pro Frontier intelligence Get started'), true);
   assert.equal(inspect('/#pricing', 'Pro Frontier intelligence Start now'), true);
+  assert.equal(inspect('/#pricing', 'Pro Frontier intelligence Rejoin Pro'), true);
   assert.equal(inspect('/plans', 'Pro Frontier intelligence Start now'), true);
   assert.equal(inspect('/#pricing', 'Upgrade your plan'), true);
   assert.equal(inspect('/?promo=plus-1-month-free#pricing', 'Claim free offer See all plans'), true);
@@ -158,23 +159,25 @@ test('14650 的 Get started 仅匹配 Pro 卡片，支持 500 档且不借用其
   assert.equal(readPricing('500', fixture({duplicateBuy:true})), null);
 });
 
-test('14649 的 Start now 兼容三档金额，只接受 Pro 自己的唯一按钮及一致选中态', () => {
-  const fixture = options => pricingFixture({buyLabel:'Start now', unrelatedLabel:'Start now', ...options});
-  for (const price of ['100', '200', '500']) {
-    const state = readPricing(price, fixture({price}));
-    assert.equal(state.button, 'Start now');
-    assert.equal(state.amount, price);
-    assert.equal(state.selected, true);
-    assert.equal(state.point.x, 430);
-    const other = price === '100' ? '200' : '100';
-    assert.equal(readPricing(price, fixture({price, selected:other})).selected, false);
-    assert.equal(readPricing(price, fixture({price:other, selected:price})).selected, false);
+test('Start now 和 Rejoin Pro 兼容三档金额，只接受 Pro 自己的唯一按钮及一致选中态', () => {
+  for (const buyLabel of ['Start now', 'Rejoin Pro']) {
+    const fixture = options => pricingFixture({buyLabel, unrelatedLabel:buyLabel, ...options});
+    for (const price of ['100', '200', '500']) {
+      const state = readPricing(price, fixture({price}));
+      assert.equal(state.button, buyLabel);
+      assert.equal(state.amount, price);
+      assert.equal(state.selected, true);
+      assert.equal(state.point.x, 430);
+      const other = price === '100' ? '200' : '100';
+      assert.equal(readPricing(price, fixture({price, selected:other})).selected, false);
+      assert.equal(readPricing(price, fixture({price:other, selected:price})).selected, false);
+    }
+    assert.equal(readPricing('200', fixture({proHasBuy:false})), null);
+    assert.equal(readPricing('200', fixture({duplicateBuy:true})), null);
   }
-  assert.equal(readPricing('200', fixture({proHasBuy:false})), null);
-  assert.equal(readPricing('200', fixture({duplicateBuy:true})), null);
 });
 
-test('连续任务使用四种购买文案时，每档金额仍可自动选择并进入结账', async () => {
+test('连续任务使用不同购买文案时，每档金额仍可自动选择并进入结账', async () => {
   let clock = 0, buyLabel, price, purchased;
   const context = vm.createContext({AsyncLocalStorage, AbortController,inspectProPricingCard, Date:{now:()=>clock}, setTimeout:(fn,ms)=>{clock+=ms;fn();}});
   vm.runInContext(upgradeSource, context);
@@ -188,7 +191,7 @@ test('连续任务使用四种购买文案时，每档金额仍可自动选择�
       if (params.x === 430) {assert.equal(price, expectedAmount); purchased = true;}
     }
   }};
-  for (buyLabel of ['Buy now', 'Upgrade to Pro', 'Get started', 'Start now']) {
+  for (buyLabel of ['Buy now', 'Upgrade to Pro', 'Get started', 'Start now', 'Rejoin Pro']) {
     for (expectedAmount of ['100', '200', '500']) {
       price = expectedAmount === '100' ? '500' : '100'; purchased = false;
       assert.ok(await context.readAllPlansState(page, expectedAmount));
@@ -254,6 +257,7 @@ const readSubmit = (labels, path = '/checkout/example', disabled = false) => vm.
 );
 test('新旧提交按钮仅在结账页识别，歧义和取消订阅均不点击', () => {
   assert.equal(readSubmit(['Upgrade to Pro']).label, 'Upgrade to Pro');
+  assert.equal(readSubmit(['Rejoin Pro']).found, false);
   assert.equal(readSubmit(['Subscribe to Pro']).enabled, true);
   assert.equal(readSubmit(['Upgrade to Pro'], '/').found, false);
   assert.equal(readSubmit(['Unsubscribe']).found, false);

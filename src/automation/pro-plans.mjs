@@ -33,7 +33,7 @@ export function inspectPricingPage() {
   if (!pricingRoute) return false;
   const text = String(document.body?.innerText || '').replace(/\s+/g, ' ').trim();
   return text.includes('Upgrade your plan')
-    || (text.includes('Frontier intelligence') && ['Buy now', 'Upgrade to Pro', 'Get started', 'Start now'].some(label => text.includes(label)))
+    || (text.includes('Frontier intelligence') && ['Buy now', 'Upgrade to Pro', 'Get started', 'Start now', 'Rejoin Pro'].some(label => text.includes(label)))
     || text.includes('Claim free offer')
     || /\bSee (?:all|plans?)\b/.test(text);
 }
@@ -70,9 +70,9 @@ export function inspectProPricingCard(expectedAmount) {
   if (cards.length !== 1) return null;
   for (const card of cards) {
     const enabled = (node) => visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true';
-    // 14649 使用 Start now，14650 使用 Get started；四种购买文案都必须限定当前 Pro 卡片且唯一，不能误点 Plus/Go 的同名按钮。
+    // 包括重新加入时的 Rejoin Pro。购买入口必须是当前 Pro 卡片内唯一可用的匹配按钮。
     const buyButtons = [...card.querySelectorAll('button,a,[role="button"]')]
-      .filter((node) => enabled(node) && ['Buy now', 'Upgrade to Pro', 'Get started', 'Start now'].includes(label(node)));
+      .filter((node) => enabled(node) && ['Buy now', 'Upgrade to Pro', 'Get started', 'Start now', 'Rejoin Pro'].includes(label(node)));
     const radios = [...card.querySelectorAll('[role="radiogroup"][aria-label="Pro usage"] [role="radio"]')].filter(enabled);
     const options = ['100', '200', '500'].map((amount) => radios.find((node) => label(node) === amount));
     // 14643 的 Pro 入口没有规格控件，要进入 Configure your plan 才能选档。

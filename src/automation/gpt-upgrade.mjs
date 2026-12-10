@@ -592,7 +592,7 @@ async function clickProCard(client, onPlans, amount, prepare) {
     await prepare?.();
     return readProCard(client, amount);
   };
-  const expectedAction = amount ? 'Buy now / Upgrade to Pro / Get started / Start now' : 'Upgrade to Pro';
+  const expectedAction = amount ? 'Buy now / Upgrade to Pro / Get started / Start now / Rejoin Pro' : 'Upgrade to Pro';
   const cardWaitMilliseconds = amount ? PRO_CARD_WAIT_MILLISECONDS : 5000;
   // AdsPower 继续按卡片实际加载状态轮询，出现即继续；暂停开发的无痕模式保留 5 秒等待。
   const card = await waitForValue(
