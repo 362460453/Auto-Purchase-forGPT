@@ -77,6 +77,10 @@ test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加
  assert.equal((await request({rows:[renewalRow],options:['renewal']},'/api/renewals')).code,202);
  assert.equal(calls.at(-1).input.renewal,true);
  assert.equal(calls.at(-1).input.rows[0].cardNumber,renewalRow.cardNumber);
+ assert.equal(calls.at(-1).input.rows[0].__uiIndex,7);
+ assert.equal((await request({rows:[{...renewalRow,__uiIndex:100}],options:['renewal']},'/api/renewals')).code,400);
+ const other={...renewalRow,adsPowerSerialNumber:'14444'};
+ assert.equal((await request({rows:[renewalRow,other],options:['renewal']},'/api/renewals')).code,400);
  assert.equal((await request({rows:[renewalRow],options:['renewal'],concurrency:11},'/api/renewals')).code,400);
  assert.equal((await request({rows:[row],purchase:false,additionalOptions:['screenshot','invoice'],planAmount:'invalid'})).code,202);
  const addons=calls.at(-1);assert.equal(addons.kind,'additional');assert.deepEqual(Object.keys(addons.input.rows[0]),['adsPowerSerialNumber','email','__uiIndex']);

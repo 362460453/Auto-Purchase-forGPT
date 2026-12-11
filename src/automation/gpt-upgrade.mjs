@@ -2632,7 +2632,8 @@ export async function runAdditionalBatch({rows, additionalOptions, concurrency=1
 export async function runRenewalBatch({rows, renewal, additionalOptions, concurrency, shouldStop, ...common}) {
   if (!renewal) return runAdditionalBatch({rows,additionalOptions,concurrency,shouldStop,...common});
   const {jobId,apiBase,apiKey,onEvent,registerRowControl} = common;
-  const results = await runWithConcurrency(rows,concurrency,async (row,index) => {
+  const results = await runWithConcurrency(rows,concurrency,async (row,position) => {
+    const index = row.__uiIndex ?? position;
     const serialNumber = row.adsPowerSerialNumber;
     const prefix = `第 ${index+1} 条 / AdsPower ${serialNumber}：`;
     const controller = new AbortController();
@@ -2724,8 +2725,9 @@ export async function runRenewalBatch({rows, renewal, additionalOptions, concurr
     emit(terminal,message,result);
     return result;
   },shouldStop);
-  return rows.map((row,index)=>{
-    if (results[index]) return results[index];
+  return rows.map((row,position)=>{
+    const index = row.__uiIndex ?? position;
+    if (results[position]) return {...results[position], index};
     const message = `第 ${index+1} 条 / AdsPower ${row.adsPowerSerialNumber}：排队任务已终止`;
     onEvent({type:'row_cancelled',index,message});
     return {index,status:'cancelled'};

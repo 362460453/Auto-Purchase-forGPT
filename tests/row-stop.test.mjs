@@ -116,25 +116,27 @@ test('续费终止只影响选中的运行行，保留已付款或待核实状�
       begun.resolve();
       return new Promise(()=>{});
     };
-    const [target,parallel,queued]=[row(0),row(1),row(2)];
+    const [target,parallel,queued]=[row(4),row(7),row(9)];
     const work=f.context.runRenewalBatch({...f.common,renewal:true,rows:[target,parallel,queued],concurrency:2,
       additionalOptions:['screenshot','invoice']});
     await begun.promise;
-    const stop=f.controls.get(0);
+    const stop=f.controls.get(4);
     assert.equal(stop(),true);
     assert.equal(stop(),false);
     await next.promise;
-    assert.ok(f.controls.has(1));
+    assert.ok(f.controls.has(7));
     assert.ok(!f.stops.includes(parallel.adsPowerSerialNumber));
     other.resolve();
-    const [result]=await work;
+    const results = await work;
+    assert.deepEqual(Array.from(results, result => result.index), [4,7,9]);
+    const [result] = results;
     assert.equal(result.status,{'未提交':'cancelled','已提交':'review','已付款':'paid'}[stage]);
     assert.equal(result.paymentReviewRequired,stage==='已提交');
     if (stage==='已付款') {
       assert.equal(result.screenshotUrl,'/proof.png');
       assert.equal(result.invoiceStatus,'failed');
     }
-    assert.deepEqual(f.events.filter(event=>event.type==='row_stop_requested').map(event=>event.index),[0]);
+    assert.deepEqual(f.events.filter(event=>event.type==='row_stop_requested').map(event=>event.index),[4]);
     assert.equal(f.controls.size,0);
   }
 });

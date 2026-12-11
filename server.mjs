@@ -193,17 +193,21 @@ async function handleRequest(request, response) {
       const renewal = options.includes('renewal');
       const additionalOptions = resolveAdditionalOptions(options.filter(option=>option!=='renewal'));
       const rows = inputRows.map((source,index)=>{
-        const row = {adsPowerSerialNumber:String(source?.adsPowerSerialNumber??'').trim(),email:String(source?.email??'').trim(),__uiIndex:index};
+        const row = {adsPowerSerialNumber:String(source?.adsPowerSerialNumber??'').trim(),email:String(source?.email??'').trim(),__uiIndex:source?.__uiIndex ?? index};
         if (!/^\d+$/.test(row.adsPowerSerialNumber) || !/^[^\s@]+@[^\s@]+$/.test(row.email)) {
           throw new Error(`第 ${index+1} 条任务的 AdsPower 编号或邮箱不正确`);
         }
         if (renewal) for (const field of ['cardNumber','expires_at','cvv']) row[field]=String(source[field]??'');
         return row;
       });
+      const indexes = rows.map(row => row.__uiIndex);
+      if (indexes.some(index => !Number.isInteger(index) || index < 0 || index >= 100) || new Set(indexes).size !== indexes.length) {
+        throw new Error('任务行号无效或重复');
+      }
       const keys = rows.map(row=>`ads:${row.adsPowerSerialNumber}`);
       if (new Set(keys).size !== keys.length) throw new Error('同一批次不能重复使用同一个 AdsPower 编号');
       const batch = beginJob(keys,{taskMode:'renewal'});
-      const historyRows = rows.map((row,index)=>({index,serial:row.adsPowerSerialNumber}));
+      const historyRows = rows.map(row => ({index:row.__uiIndex, serial:row.adsPowerSerialNumber}));
       batch.onEvent({type:'job_started',historyRows,historyTitle:'续费任务',message:`续费任务已启动：${rows.length} 条，并发 ${concurrency}`});
       batch.track(runRenewalBatch({rows,renewal,additionalOptions,concurrency,...batch,
         apiBase:apiBase||process.env.ADSPOWER_API_BASE,apiKey:apiKey||process.env.ADSPOWER_API_KEY}));

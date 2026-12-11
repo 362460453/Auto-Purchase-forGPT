@@ -15,11 +15,20 @@ let reading = 0;
 let batch;
 let pending;
 
+const resumableStates = new Set(['待执行', '失败', '已取消']);
+const selectedOptions = () => options.filter(option => option.checked).map(option => option.value);
+const canStartBatch = selected => !batch?.running && !pending && Boolean(concurrency.value)
+  && concurrency.validity.valid && selected.length > 0;
+// 已确认付款、无需续费和付款结果未确认的行保留原状态，避免再次提交支付。
+const canRenewRow = row => resumableStates.has(row.renewalState || '待执行');
+const canResumeRow = (row, renewal) => renewal ? canRenewRow(row) : resumableStates.has(row.state);
+
 function syncControls() {
   const running = Boolean(batch?.running || pending);
   for (const control of [fileInput,concurrency,...options]) control.disabled = running;
-  start.disabled = running || !rows.length || !concurrency.value || !concurrency.validity.valid || !options.some(option=>option.checked)
-    || (options[0].checked && rows.some(row=>row.state==='付款待核实'));
+  const selected = selectedOptions();
+  const renewal = selected.includes('renewal');
+  start.disabled = !canStartBatch(selected) || !rows.some(row => !renewal || canRenewRow(row));
   stop.disabled = !batch?.running || batch.stopped;
 }
 
@@ -48,14 +57,31 @@ async function stopRow(index, row) {
 function renderRows() {
   results.replaceChildren();
   get('#renewal-list').hidden = !rows.length;
+  const selected = selectedOptions();
+  const renewal = selected.includes('renewal');
+  const ready = canStartBatch(selected);
   for (const [index,row] of rows.entries()) {
     const tr = results.insertRow();
-    for (const text of [row.adsPowerSerialNumber,row.email,row.cardNumber,row.state,row.detail]) {
+    const state = ['已完成', '付款待核实'].includes(row.renewalState) ? row.renewalState : row.state;
+    for (const text of [row.adsPowerSerialNumber,row.email,row.cardNumber,state,row.detail]) {
       const cell = tr.insertCell();
       cell.textContent=text;
       cell.title=text;
     }
     const actions = tr.insertCell();
+    actions.className = 'row-actions';
+    for (const [label, className, candidates] of [
+      ['重试', 'row-retry', [row]],
+      ['从本行继续', 'row-continue', rows.slice(index)],
+    ]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = className;
+      button.textContent = label;
+      button.disabled = !ready || !candidates.some(item => canResumeRow(item, renewal));
+      button.addEventListener('click', () => startBatch(candidates, true));
+      actions.append(button);
+    }
     if (batch?.running && row.running) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -75,12 +101,12 @@ function renderRows() {
       shot.append(link);
     } else shot.textContent=row.screenshotError || '—';
     const invoice = tr.insertCell();
-    if (row.invoiceFileNameAvailable && batch) {
+    if (row.invoiceAccess) {
       const button = document.createElement('button');
       button.type='button';
       button.className='secondary';
       button.textContent='保存发票';
-      const {jobId,resultToken} = batch;
+      const {jobId,resultToken} = row.invoiceAccess;
       button.addEventListener('click',async ()=>{
         try {
           const response=await fetch(`/api/jobs/${jobId}/invoices/${index}`,{headers:{Authorization:`Bearer ${resultToken}`}});
@@ -106,7 +132,7 @@ fileInput.addEventListener('change',async ()=>{
   const request=++reading;
   try {
     const records=parseCsv(await file.text());
-    if(request!==reading)return;
+    if(request!==reading || batch?.running || pending)return;
     const header=records.shift()||[];
     const fields=['adsPowerSerialNumber','email','cardNumber','expires_at','cvv'];
     if(fields.slice(0,2).some(field=>header.filter(value=>value===field).length!==1)
@@ -120,7 +146,7 @@ fileInput.addEventListener('change',async ()=>{
     batch=null;
     status.textContent=`${file.name} · ${rows.length} 条`;
   } catch(error) {
-    if(request!==reading)return;
+    if(request!==reading || batch?.running || pending)return;
     rows=[];
     status.textContent=error.message;
   }
@@ -128,14 +154,17 @@ fileInput.addEventListener('change',async ()=>{
 });
 
 function handleEvent(payload) {
-  if (payload.jobId!==batch?.jobId) return;
-  const row=rows[payload.index];
+  if (!batch || payload.jobId!==batch.jobId) return;
+  const row=batch.indexes.has(payload.index) ? rows[payload.index] : undefined;
   if (row) {
     const states={row_started:'执行中',additional_started:'执行中',row_payment_confirmed:'已完成',
       row_failed:'失败',row_succeeded:payload.status==='skipped'?'无需续费':'已完成',
       row_cancelled:payload.paymentReviewRequired?'付款待核实':'已取消',
       additional_finished:{completed:'已完成',failed:'失败',cancelled:'已取消'}[payload.additionalStatus]};
-    if(states[payload.type]) row.state=states[payload.type];
+    if (states[payload.type]) {
+      row.state = states[payload.type];
+      if (batch.renewal) row.renewalState = row.state;
+    }
     if (['row_started','additional_started'].includes(payload.type)) row.running = true;
     if (payload.type === 'row_stop_requested') row.stopRequested = true;
     if (['row_failed','row_succeeded','row_cancelled','additional_finished'].includes(payload.type)) {
@@ -143,16 +172,25 @@ function handleEvent(payload) {
       row.stopRequested = false;
     }
     if(payload.message) row.detail=payload.message.replace(/^第 \d+ 条 \/ AdsPower [^：]+：/,'');
-    for(const key of ['screenshotUrl','screenshotError','invoiceError','invoiceFileNameAvailable']) {
-      if(payload[key]!==undefined) row[key]=payload[key];
+    if (payload.screenshotUrl) row.screenshotUrl = payload.screenshotUrl;
+    for (const key of ['screenshotError', 'invoiceError']) {
+      if (payload[key] !== undefined) row[key] = payload[key];
+    }
+    if (payload.invoiceFileNameAvailable) {
+      // 按发票生成时的批次令牌和原行号读取，重试其他行后仍能保存。
+      row.invoiceAccess = {jobId:batch.jobId, resultToken:batch.resultToken};
     }
   }
   if(payload.type==='job_finished'||payload.type==='job_failed') {
     batch.running=false;
-    for (const row of rows) {
+    for (const index of batch.indexes) {
+      const row = rows[index];
       row.running = false;
       row.stopRequested = false;
-      if (row.state === '执行中' || row.state === '待执行') row.state = '结果未确认';
+      if (row.state === '执行中' || row.state === '待执行') {
+        row.state = '结果未确认';
+        if (batch.renewal) row.renewalState = row.state;
+      }
     }
     status.textContent=payload.type==='job_failed'?'续费任务异常结束':'本批任务已结束';
   }
@@ -164,22 +202,31 @@ document.addEventListener('renewal-event',event=>{
   else handleEvent(event.detail);
 });
 
-start.addEventListener('click',async ()=>{
-  if(start.disabled)return;
-  const selected=options.filter(option=>option.checked).map(option=>option.value);
-  pending=[];
-  syncControls();
+async function startBatch(candidates, resume = false) {
+  const selected = selectedOptions();
+  if (!canStartBatch(selected)) return;
+  const renewal = selected.includes('renewal');
+  const taskRows = candidates.filter(row => rows[row.__uiIndex] === row
+    && (resume ? canResumeRow(row, renewal) : !renewal || canRenewRow(row)));
+  if (!taskRows.length) return;
+  // 子批次复用导入时绑定的账号和卡资料，事件与历史按原行号回填。
+  const submitted = taskRows.map(({adsPowerSerialNumber,email,cardNumber,expires_at,cvv,__uiIndex}) => ({
+    adsPowerSerialNumber, email, __uiIndex, ...(renewal ? {cardNumber,expires_at,cvv} : {}),
+  }));
+  pending = [];
+  renderRows();
   try {
     const {apiBase,apiKey}=JSON.parse(localStorage.getItem('gpt-upgrade-settings')||'{}');
-    const submitted=rows.map(({adsPowerSerialNumber,email,cardNumber,expires_at,cvv})=>({adsPowerSerialNumber,email,
-      ...(selected.includes('renewal')?{cardNumber,expires_at,cvv}:{})}));
     const response=await fetch('/api/renewals',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({rows:submitted,options:selected,concurrency:Number(concurrency.value),apiBase,apiKey})});
     const data=await response.json();
     if(!response.ok)throw new Error(data.error||'续费任务未启动');
-    batch={...data,running:true};
-    rememberHistoryRows(batch.jobId,selected.includes('renewal')?rows:submitted);
-    for(const row of rows) Object.assign(row,{state:'待执行',running:false,stopRequested:false,detail:'',screenshotUrl:'',screenshotError:'',invoiceError:'',invoiceFileNameAvailable:false});
+    batch = {...data, running:true, renewal, indexes:new Set(submitted.map(row => row.__uiIndex))};
+    rememberHistoryRows(batch.jobId, submitted);
+    for (const row of taskRows) {
+      Object.assign(row, {state:'待执行', running:false, stopRequested:false, detail:''});
+      if (renewal) row.renewalState = row.state;
+    }
     status.textContent='续费任务已启动';
     for(const event of pending)handleEvent(event);
   } catch(error) {
@@ -188,7 +235,9 @@ start.addEventListener('click',async ()=>{
     pending=null;
     renderRows();
   }
-});
+}
+
+start.addEventListener('click', () => startBatch(rows));
 
 stop.addEventListener('click',async ()=>{
   if(stop.disabled)return;
@@ -206,5 +255,5 @@ stop.addEventListener('click',async ()=>{
   }
 });
 
-panel.addEventListener('input',syncControls);
+panel.addEventListener('input',renderRows);
 get('#renewal-refresh-history').addEventListener('click',loadRecentHistory);
