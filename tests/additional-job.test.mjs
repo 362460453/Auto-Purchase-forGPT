@@ -293,6 +293,41 @@ test('空白点击避开弹框和交互控件，视口没有安全空白时跳�
   assert.equal(context.inspectSettingsBlankPoint(),null);
 });
 
+test('账单付款方式弹窗仅点击框外空白一次，首页验证弹窗保持等待', async () => {
+  const actions = [];
+  const context = vm.createContext({AsyncLocalStorage, AbortController, setTimeout: callback => callback()});
+  vm.runInContext(source, context);
+  const rect = {left:200, top:100, right:700, bottom:550, width:500, height:450};
+  const dialog = {getBoundingClientRect: () => rect, innerText:'Review payment method\nPay now'};
+  const link = {closest: () => link};
+  const backdrop = {closest: () => null};
+  Object.assign(context, {
+    location:{origin:'https://chatgpt.com', pathname:'/settings/billing'},
+    innerWidth:900, innerHeight:700,
+    getComputedStyle:() => ({visibility:'visible', display:'block', cursor:'auto'}),
+    document:{
+      querySelectorAll: () => [dialog],
+      elementFromPoint: (x, y) => x > rect.right ? backdrop : link,
+    },
+  });
+  context.evaluate = async (_page, expression) => vm.runInContext(expression, context);
+  context.mouseClick = async (_page, point) => actions.push(point);
+  const dismissBillingPopup = context.createOverlayDismissal({}, () => {}, 'billing');
+  assert.equal(await dismissBillingPopup(), true);
+  assert.equal(await dismissBillingPopup(), false);
+  assert.equal(actions.length, 1);
+  assert.ok(actions[0].x > rect.right);
+
+  context.location.pathname = '/';
+  dialog.innerText = 'Verify your identity with a verification code';
+  const dismissHomePopup = context.createOverlayDismissal({}, () => {});
+  assert.equal(await dismissHomePopup(), false);
+  assert.equal(await dismissHomePopup({allowBlank:true}), false);
+  dialog.innerText = 'More relevant, personalized replies';
+  assert.equal(await dismissHomePopup(), true);
+  assert.equal(actions.length, 2);
+});
+
 test('ChatGPT 登录注册路由和未找到账号会立即报未登录，验证页仍提示人工处理', () => {
   const read = (path, text, origin='https://chatgpt.com', showEmail=false, showCode=false) => vm.runInNewContext(
     `(${inspectLoginPage})(${JSON.stringify(LOGIN_SELECTORS)})`, {

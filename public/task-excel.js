@@ -1,4 +1,4 @@
-import { buildResultsRows } from './task-export.js';
+import { buildRenewalResultsRows, buildResultsRows } from './task-export.js';
 // 随控制台加载本地组件，服务关闭后已在页面内存中的 CPA/Key 仍能导出，不依赖 CDN。
 import './vendor/exceljs-4.4.0.min.js';
 
@@ -31,7 +31,16 @@ export async function buildResultsWorkbook(rows, states, pendingSubscriptionType
   ExcelJS, loadScreenshot = loadExportScreenshot,
 } = {}) {
   const records = buildResultsRows(rows, states, pendingSubscriptionType);
-  records[0].push('Billing 截图');
+  const profileWidth = records[0][5] === '比特窗口 ID / 序号' ? 35 : 18;
+  return buildWorkbookWithScreenshots(records, states, {
+    ExcelJS, loadScreenshot, sheetName:'任务结果', imageHeading:'Billing 截图',
+    widths:[34,22,23,36,30,profileWidth,16,44,26,28,32,32,28,24,34],
+  });
+}
+
+async function buildWorkbookWithScreenshots(records, states, {ExcelJS, loadScreenshot, sheetName, widths, imageHeading}) {
+  const screenshotStatusColumn = records[0].indexOf('截图状态') + 1;
+  records[0].push(imageHeading);
   const imageColumn = records[0].length;
   records.slice(1).forEach(record => record.push(''));
   // Excel 单元格最多 32767 字符；绝不静默截断 CPA 或 Key，错误只含行号和列名。
@@ -41,9 +50,7 @@ export async function buildResultsWorkbook(rows, states, pendingSubscriptionType
     }
   }
   const workbook = new ExcelJS.Workbook();
-  const sheet = workbook.addWorksheet('任务结果', {views:[{state:'frozen', xSplit:1, ySplit:1}]});
-  const profileWidth = records[0][5] === '比特窗口 ID / 序号' ? 35 : 18;
-  const widths = [34,22,23,36,30,profileWidth,16,44,26,28,32,32,28,24,34];
+  const sheet = workbook.addWorksheet(sheetName, {views:[{state:'frozen', xSplit:1, ySplit:1}]});
   sheet.columns = widths.map(width => ({width}));
   sheet.addRows(records);
   sheet.autoFilter = {from:{row:1,column:1}, to:{row:records.length,column:imageColumn}};
@@ -59,7 +66,7 @@ export async function buildResultsWorkbook(rows, states, pendingSubscriptionType
   let imageCount = 0;
   const missingImages = [];
   // 按原任务行序号绑定图片；单张图片失效不丢弃其他账号结果，也不修改页面里的任务状态。
-  for (let index = 0; index < rows.length; index++) {
+  for (let index = 0; index < records.length - 1; index++) {
     const state = states[index] || {};
     const row = sheet.getRow(index + 2);
     if (!state.screenshotUrl) {
@@ -77,7 +84,7 @@ export async function buildResultsWorkbook(rows, states, pendingSubscriptionType
       imageCount++;
     } catch {
       missingImages.push(index + 1);
-      row.getCell(9).value = '已截图；导出时图片不可用';
+      row.getCell(screenshotStatusColumn).value = '已截图；导出时图片不可用';
       row.getCell(imageColumn).value = '图片读取失败或已清理，请重新截图后导出';
     }
   }
@@ -88,6 +95,19 @@ export async function buildResultsExcel(rows, states, pendingSubscriptionType = 
   const ExcelJS = options.ExcelJS || globalThis.ExcelJS;
   if (!ExcelJS?.Workbook) throw exportError('Excel 导出组件未就绪，请检查本地服务');
   const {workbook, imageCount, missingImages} = await buildResultsWorkbook(rows, states, pendingSubscriptionType, {...options,ExcelJS});
+  return encodeWorkbook({workbook, imageCount, missingImages});
+}
+
+export async function buildRenewalResultsExcel(rows, {ExcelJS = globalThis.ExcelJS, loadScreenshot = loadExportScreenshot} = {}) {
+  if (!ExcelJS?.Workbook) throw exportError('Excel 导出组件未就绪，请检查本地服务');
+  const result = await buildWorkbookWithScreenshots(buildRenewalResultsRows(rows), rows, {
+    ExcelJS, loadScreenshot, sheetName:'续费任务', imageHeading:'账单截图',
+    widths:[10,18,36,24,22,16,53,24,24,24,34],
+  });
+  return encodeWorkbook(result);
+}
+
+async function encodeWorkbook({workbook, imageCount, missingImages}) {
   try {
     const buffer = await workbook.xlsx.writeBuffer();
     return {blob:new Blob([buffer], {type:EXCEL_MIME}), imageCount, missingImages};

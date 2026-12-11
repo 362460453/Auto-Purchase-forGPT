@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import '../public/vendor/exceljs-4.4.0.min.js';
-import {buildResultsExcel, loadExportScreenshot, EXCEL_MIME} from '../public/task-excel.js';
+import {buildRenewalResultsExcel, buildResultsExcel, loadExportScreenshot, EXCEL_MIME} from '../public/task-excel.js';
 
 const ExcelJS = globalThis.ExcelJS;
 const bytes = new Uint8Array(await readFile(new URL('./fixtures/billing-export.png', import.meta.url)));
@@ -121,4 +121,38 @@ test('截图加载只读取本地 PNG，拒绝外部路径、失败响应和损�
   await assert.rejects(loadExportScreenshot('/api/screenshots/fixture.png'), /不可用/);
   status=200;body=new TextEncoder().encode('<html>Error</html>');
   await assert.rejects(loadExportScreenshot('/api/screenshots/fixture.png'), /PNG/);
+});
+
+test('续费整表和单行保留原行号，账单截图内嵌，图片不可用时标记对应行', async () => {
+  const first = {__uiIndex:2, adsPowerSerialNumber:'00102', email:'first@example.invalid',
+    cardNumber:'0001234567890123456', expires_at:'仅付款', cvv:'仅付款', state:'已完成',
+    invoiceAccess:{resultToken:'仅用于发票读取'}, subscriptionType:'ChatGPT Pro 200',
+    finishedAt:'2026-12-11T07:03:09Z', screenshotUrl:'/api/screenshots/first.png'};
+  const second = {__uiIndex:7, adsPowerSerialNumber:'00107', email:'second@example.invalid',
+    state:'失败', screenshotUrl:'/api/screenshots/second.png'};
+  const loadScreenshot = async url => {
+    if (url === second.screenshotUrl) throw new Error('截图已清理');
+    return picture;
+  };
+  for (const rows of [[first], [first, second]]) {
+    const result = await buildRenewalResultsExcel(rows, {ExcelJS, loadScreenshot});
+    const workbook = await reopen(result.blob);
+    const sheet = workbook.getWorksheet('续费任务');
+    assert.equal(sheet.rowCount, rows.length + 1);
+    assert.deepEqual(sheet.getRow(2).values.slice(1,11), [
+      '3','00102','first@example.invalid','0001234567890123456','ChatGPT Pro 200','已完成','','已完成','已下载','2026-12-11 15:03:09',
+    ]);
+    const [image] = sheet.getImages();
+    assert.equal(sheet.getImages().length, 1);
+    assert.equal(result.imageCount, 1);
+    assert.equal(image.range.tl.nativeRow, 1);
+    assert.equal(image.range.tl.nativeCol, 10);
+    assert.deepEqual(new Uint8Array(workbook.getImage(image.imageId).buffer), bytes);
+    if (rows.length > 1) {
+      assert.deepEqual(result.missingImages, [2]);
+      assert.equal(sheet.getCell('A3').value, '8');
+      assert.match(sheet.getCell('H3').value, /图片不可用/);
+      assert.equal(sheet.getCell('I3').value, '未勾选');
+    }
+  }
 });

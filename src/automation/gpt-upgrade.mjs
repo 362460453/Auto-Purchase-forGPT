@@ -1792,16 +1792,27 @@ async function verifyExistingStripeBillingAddress(debugPort) {
 
 const ACCOUNT_SETTINGS_CONTROLS = '[role="menu"] button,[role="menu"] a,[role="menu"] [role="button"],[role="menuitem"]';
 
-function inspectSettingsBlankPoint() {
-  if (location.origin !== 'https://chatgpt.com' || document.readyState === 'loading'
-    || /^\/(auth|checkout|settings)(\/|$)/.test(location.pathname)) return null;
+function inspectSettingsBlankPoint(scope = 'home', requireDialog = false) {
+  const billing = scope === 'billing';
+  if (location.origin !== 'https://chatgpt.com'
+    || (billing ? !['/', '/settings/billing'].includes(location.pathname)
+      : /^\/(auth|checkout|settings)(\/|$)/.test(location.pathname) || location.hash === '#pricing')) return null;
   const dialogSelector = 'dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"]';
   const interactive = 'a,button,input,select,textarea,label,summary,form,iframe,video,[role="button"],[role="link"],[role="menu"],[role="menuitem"],[role="radio"],[role="tab"],[contenteditable],[onclick],[tabindex]:not([tabindex="-1"])';
-  const dialogs = [...document.querySelectorAll(dialogSelector)].filter(node => {
+  const visibleDialogs = [...document.querySelectorAll(dialogSelector)].filter(node => {
     const rect = node.getBoundingClientRect();
     const style = getComputedStyle(node);
     return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-  }).map(node => node.getBoundingClientRect());
+  });
+  const reviewPayment = /Review payment method|检查付款方式|核对付款方式|查看付款方式/i;
+  const manualDialog = /CAPTCHA|verify (?:your identity|your email|you are human)|verification code|security check|two-factor authentication|sign in|log in|sign up|身份验证|验证码|安全检查|两步验证/i;
+  const text = node => String(node.innerText || node.textContent || '').trim();
+  const safeToDismiss = billing
+    ? visibleDialogs.some(node => reviewPayment.test(text(node)))
+    : !visibleDialogs.some(node => manualDialog.test(text(node))
+      || /^(Settings|设置)(?:\s|$)/i.test(text(node)) || node.querySelector?.('input,iframe'));
+  if (!safeToDismiss || (requireDialog && !visibleDialogs.length)) return null;
+  const dialogs = visibleDialogs.map(node => node.getBoundingClientRect());
   const points = [[.5,.15],[.86,.32],[.86,.65],[.5,.85],[.26,.35],[.26,.65]];
   // 优先根据弹框边界找空白，最后检查页面中的空白位置。命中真实控件或弹框内容都不点击。
   for (const rect of dialogs) {
@@ -1819,6 +1830,26 @@ function inspectSettingsBlankPoint() {
     if (hit && !hit.closest(interactive) && !hit.closest(dialogSelector) && getComputedStyle(hit).cursor !== 'pointer') return {x,y};
   }
   return null;
+}
+
+function createOverlayDismissal(page, onStep, scope = 'home') {
+  let clicked = false;
+  return async ({allowBlank = false, skip = () => false} = {}) => {
+    if (clicked) return false;
+    const read = () => evaluate(page, `(${inspectSettingsBlankPoint.toString()})(${JSON.stringify(scope)},${!allowBlank})`).catch(() => null);
+    const first = await read();
+    if (!Number.isFinite(first?.x) || !Number.isFinite(first?.y)) return false;
+    // 弹窗可能仍在动画或已自行消失，复查同一空白点后只点一次。
+    await sleep(250);
+    if (await skip()) return false;
+    const point = await read();
+    if (!point || point.x !== first.x || point.y !== first.y) return false;
+    assertTaskActive();
+    clicked = true;
+    onStep(scope === 'billing' ? '点击付款方式提示外的空白处' : '点击首页提示外的空白处');
+    await mouseClick(page, point);
+    return true;
+  };
 }
 
 async function readSettingsMenuState(page) {
@@ -1901,29 +1932,22 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
       && state.point.y >= 0 && state.point.y <= state.viewport.height;
     const readPoint = async () => (await readAdsPowerLoginState(homePage))?.profile;
     const menuOrSettings = async () => await readSettingsPageState(homePage) || await readSettingsMenuState(homePage);
-    let blankClicked = false;
+    const dismissHomePopup = createOverlayDismissal(homePage, onStep);
+    const skip = () => readSettingsPageState(homePage);
     let nextRecoveryAt = Date.now()+8000;
     const clearObstruction = async () => {
-      // 8 秒用于判断导航受阻并触发一次空白点击，随后仍使用整行剩余时间等待设置打开。
-      if (blankClicked || Date.now()<nextRecoveryAt) return false;
+      if (await dismissHomePopup({skip})) return true;
+      // 没识别到弹窗时沿用导航受阻后的空白恢复，等待仍使用整行截止时间。
+      if (Date.now()<nextRecoveryAt) return false;
       nextRecoveryAt = Date.now()+2000;
-      const readBlank = () => evaluate(homePage,`(${inspectSettingsBlankPoint.toString()})()`);
-      const first = await readBlank();
-      if (!first) return false;
-      await sleep(250);
-      if (await readSettingsPageState(homePage)) return false;
-      const point = await readBlank();
-      if (!point || point.x!==first.x || point.y!==first.y) return false;
-      blankClicked = true;
-      onStep('设置导航受阻，点击弹框外的页面空白处');
-      await mouseClick(homePage,point);
-      return true;
+      return dismissHomePopup({allowBlank:true, skip});
     };
     // 账号菜单已打开或 Settings 已由页面跳转时直接接续，避免再次点头像反而关掉菜单。
     const openMenu = async () => {
       let previousPoint;
       const entry = await waitForValue(async () => {
         if (await menuOrSettings()) return {opened:true};
+        await dismissHomePopup({skip});
         const state = await readPoint();
         const point = validPoint(state) ? state.point : null;
         if (!point) await clearObstruction();
@@ -1954,7 +1978,6 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
     await openMenu();
     if (await readSettingsPageState(homePage)) return attached;
 
-    blankClicked = false;
     nextRecoveryAt = Date.now()+8000;
     onStep('点击 Settings');
     await clickAndConfirm(
@@ -1994,6 +2017,7 @@ async function captureAccountBillingProof(page, { email, debugPort }, onStep = (
     const attached = await openAccountSettings(page, debugPort, onStep);
     homePage = attached.page;
     extra = attached.extra;
+    const dismissBillingPopup = createOverlayDismissal(homePage, onStep, 'billing');
     onStep('点击 Billing');
     await clickAndConfirm(
       homePage,
@@ -2002,6 +2026,10 @@ async function captureAccountBillingProof(page, { email, debugPort }, onStep = (
         alternateTexts: ['账单'],
         retryNavigation: true, onStep,
         region: 'left',
+        recoverNavigation: async () => {
+          await dismissBillingPopup();
+          return (await readBillingPanelState(homePage)).billingOpen;
+        },
         timeoutMilliseconds: 10000,
         timeoutMessage: '设置弹窗里没有找到可点击的 Billing',
         stabilityMilliseconds: 600,
@@ -2017,6 +2045,7 @@ async function captureAccountBillingProof(page, { email, debugPort }, onStep = (
     let stableLayout = '';
     // 网络慢时邮箱值可能晚于标题；只用整行剩余时间等待，未入镜或超时不能保存缺邮箱的截图。
     await waitForValue(async () => {
+      await dismissBillingPopup();
       const state = await readBillingPanelState(homePage);
       const zoom = await readBillingBrowserZoom(homePage);
       if (!state.screenshotReady || Math.abs(zoom - 0.75) >= 0.005 || !Number.isFinite(zoom)) { stableLayout = ''; return false; }
@@ -2052,7 +2081,12 @@ async function captureAccountInvoice(page, {debugPort}, onStep = () => {}) {
   try {
     const attached=await openAccountSettings(page,debugPort,onStep);extra=attached.extra;
     const billing=attached.page;
-    const read=()=>evaluate(billing,`(${inspectLatestInvoice.toString()})()`);
+    const dismissBillingPopup = createOverlayDismissal(billing, onStep, 'billing');
+    const read = async () => {
+      await dismissBillingPopup();
+      return evaluate(billing,`(${inspectLatestInvoice.toString()})()`);
+    };
+    await dismissBillingPopup();
     onStep('点击 Billing，等待 Transaction history 最新交易');
     await clickAndConfirm(billing,'Billing',{alternateTexts:['账单'],region:'left',stabilityMilliseconds:600},async()=>Boolean((await read())?.ready),20000,'Billing 的交易记录尚未加载');
     let state;
@@ -2383,9 +2417,14 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
     await sleep(1200);
 
     onStep('识别首页升级入口');
+    const dismissHomePopup = createOverlayDismissal(page, onStep);
     // 优先右上角 Upgrade，没有则 Free offer，再没有则 Claim offer；超时说明入口未出现，当前任务失败。
     const entry = await waitForValue(
-      async () => { await prepare?.(); return readHomeUpgradeEntry(page); },
+      async () => {
+        if (adsMode) await dismissHomePopup();
+        await prepare?.();
+        return readHomeUpgradeEntry(page);
+      },
       Boolean,
       45000,
       'ChatGPT 首页已打开，但没有找到右上角 Upgrade、Free offer 或 Claim offer',
@@ -2672,6 +2711,7 @@ export async function runRenewalBatch({rows, renewal, additionalOptions, concurr
       browser = await connectCdp(ws);
       const result = await payRenewalInvoice(billing,row,{
         browser,getTargets:()=>getTargets(profile.debugPort),connect:connectCdp,evaluate,wait:waitForValue,sleep,click:mouseClick,step,
+        dismissBillingPopup:createOverlayDismissal(billing, step, 'billing'),
         fill:(client,selector,value,label)=>focusAndType(client,selector,value,{label,normalize:normalizeDigits,intervalMilliseconds:110}),
         onSubmit:()=>{assertTaskActive();submitted=true;},
         onPaid:async (result, invoicePage)=>{

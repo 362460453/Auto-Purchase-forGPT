@@ -1,5 +1,6 @@
 import {parseCsv} from './csv.js';
 import {loadRecentHistory,rememberHistoryRows} from './task-history.js';
+import {buildRenewalResultsExcel} from './task-excel.js';
 
 const panel = document.querySelector('#renewal-panel');
 const get = selector => panel.querySelector(selector);
@@ -7,6 +8,7 @@ const fileInput = get('#renewal-file');
 const concurrency = get('#renewal-concurrency');
 const start = get('#renewal-start');
 const stop = get('#renewal-stop');
+const exportAll = get('#renewal-export');
 const status = get('#renewal-status');
 const options = [...panel.querySelectorAll('input[name="renewalOptions"]')];
 const results = get('#renewal-rows');
@@ -14,6 +16,8 @@ let rows = [];
 let reading = 0;
 let batch;
 let pending;
+let exporting = false;
+const displayedState = row => ['已完成', '付款待核实'].includes(row.renewalState) ? row.renewalState : row.state;
 
 const resumableStates = new Set(['待执行', '失败', '已取消']);
 const selectedOptions = () => options.filter(option => option.checked).map(option => option.value);
@@ -30,6 +34,7 @@ function syncControls() {
   const renewal = selected.includes('renewal');
   start.disabled = !canStartBatch(selected) || !rows.some(row => !renewal || canRenewRow(row));
   stop.disabled = !batch?.running || batch.stopped;
+  exportAll.disabled = exporting || !rows.length;
 }
 
 async function stopRow(index, row) {
@@ -62,8 +67,7 @@ function renderRows() {
   const ready = canStartBatch(selected);
   for (const [index,row] of rows.entries()) {
     const tr = results.insertRow();
-    const state = ['已完成', '付款待核实'].includes(row.renewalState) ? row.renewalState : row.state;
-    for (const text of [row.adsPowerSerialNumber,row.email,row.cardNumber,state,row.detail]) {
+    for (const text of [row.adsPowerSerialNumber,row.email,row.cardNumber,displayedState(row),row.detail]) {
       const cell = tr.insertCell();
       cell.textContent=text;
       cell.title=text;
@@ -91,6 +95,13 @@ function renderRows() {
       button.addEventListener('click',()=>stopRow(index,row));
       actions.append(button);
     }
+    const exportRow = document.createElement('button');
+    exportRow.type = 'button';
+    exportRow.className = 'row-additional';
+    exportRow.textContent = '导出本行';
+    exportRow.disabled = exporting;
+    exportRow.addEventListener('click', () => exportRenewals([row], true));
+    actions.append(exportRow);
     const shot = tr.insertCell();
     if (row.screenshotUrl) {
       const link = document.createElement('a');
@@ -124,6 +135,37 @@ function renderRows() {
   }
   syncControls();
 }
+
+async function exportRenewals(selectedRows, single = false) {
+  if (exporting || !selectedRows.length) return;
+  // 固定当前行、状态及截图链接，导出期间收到的批次事件只更新页面。
+  const snapshot = selectedRows.map(row => ({...row, state:displayedState(row)}));
+  exporting = true;
+  status.textContent = '正在生成续费表格并嵌入截图…';
+  renderRows();
+  try {
+    const {blob, imageCount, missingImages} = await buildRenewalResultsExcel(snapshot);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    const stamp = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai', dateStyle:'short', timeStyle:'medium'})
+      .format(new Date()).replace(' ', '_').replaceAll(':', '-');
+    const rowLabel = single ? `_第${snapshot[0].__uiIndex + 1}行` : '';
+    link.download = `续费任务${rowLabel}_${stamp}.xlsx`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const missing = missingImages.map(number => snapshot[number - 1].__uiIndex + 1);
+    status.textContent = `已导出 ${snapshot.length} 条续费任务和 ${imageCount} 张截图`
+      + (missing.length ? `，第 ${missing.join('、')} 行截图不可用，已在文件中标明` : '');
+  } catch (error) {
+    status.textContent = error.exportMessage || '续费表格导出失败，请重试';
+  } finally {
+    exporting = false;
+    renderRows();
+  }
+}
+
+exportAll.addEventListener('click', () => exportRenewals(rows));
 
 fileInput.addEventListener('change',async ()=>{
   const file=fileInput.files[0];
@@ -170,10 +212,15 @@ function handleEvent(payload) {
     if (['row_failed','row_succeeded','row_cancelled','additional_finished'].includes(payload.type)) {
       row.running = false;
       row.stopRequested = false;
+      row.finishedAt ||= payload.timestamp;
+    }
+    if (payload.type === 'row_payment_confirmed') {
+      row.finishedAt = payload.timestamp;
+      row.subscriptionType = payload.subscriptionType;
     }
     if(payload.message) row.detail=payload.message.replace(/^第 \d+ 条 \/ AdsPower [^：]+：/,'');
     if (payload.screenshotUrl) row.screenshotUrl = payload.screenshotUrl;
-    for (const key of ['screenshotError', 'invoiceError']) {
+    for (const key of ['screenshotStatus', 'screenshotError', 'invoiceStatus', 'invoiceError']) {
       if (payload[key] !== undefined) row[key] = payload[key];
     }
     if (payload.invoiceFileNameAvailable) {
@@ -189,6 +236,7 @@ function handleEvent(payload) {
       row.stopRequested = false;
       if (row.state === '执行中' || row.state === '待执行') {
         row.state = '结果未确认';
+        row.finishedAt ||= payload.timestamp;
         if (batch.renewal) row.renewalState = row.state;
       }
     }
@@ -224,7 +272,8 @@ async function startBatch(candidates, resume = false) {
     batch = {...data, running:true, renewal, indexes:new Set(submitted.map(row => row.__uiIndex))};
     rememberHistoryRows(batch.jobId, submitted);
     for (const row of taskRows) {
-      Object.assign(row, {state:'待执行', running:false, stopRequested:false, detail:''});
+      Object.assign(row, {state:'待执行', running:false, stopRequested:false, detail:'', additionalOptions:selected});
+      if (row.renewalState !== '已完成') row.finishedAt = '';
       if (renewal) row.renewalState = row.state;
     }
     status.textContent='续费任务已启动';

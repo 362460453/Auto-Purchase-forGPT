@@ -122,11 +122,13 @@ export async function submitHostedRenewal(billing, invoice, row, due, {
 
 export async function payRenewalInvoice(billing, row, {
   browser, getTargets, connect, evaluate, wait, sleep, click, fill, step, onSubmit, onPaid,
+  dismissBillingPopup = () => false,
 }) {
   const readBilling = selected => evaluate(billing, `(${inspectRenewalBilling.toString()})(${JSON.stringify(row.email.toLowerCase())},${JSON.stringify(selected ?? null)})`);
   const readDue = (original = null) => {
     let previous;
     return wait(async () => {
+      if (await dismissBillingPopup()) previous = null;
       const state = await readBilling();
       if (!state || state.due && state.emailStatus === 'loading') return null;
       if (original && (!state.due || ['plan','date','amount'].some(key=>state[key]!==original[key]))) {

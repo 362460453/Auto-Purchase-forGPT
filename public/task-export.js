@@ -18,15 +18,33 @@ export function twoFactorStatusText(state = {}) {
   return state.additionalOptions?.includes('2fa') ? '待处理' : '未勾选';
 }
 
+export function screenshotStatusText(state = {}) {
+  return state.screenshotUrl ? '已完成'
+    : state.screenshotError ? `未完成：${state.screenshotError}`
+    : state.screenshotStatus === 'skipped' ? '未勾选'
+    : state.additionalOptions?.includes('screenshot') ? '未完成' : '';
+}
+
+export function buildRenewalResultsRows(rows) {
+  const header = ['原行号', 'AdsPower 编号', '邮箱', '卡号', '订阅类型', '任务状态', '详情', '截图状态', '发票状态', '结束时间'];
+  const time = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai', dateStyle:'short', timeStyle:'medium'});
+  return [header, ...rows.map((row, index) => {
+    const finished = row.finishedAt ? new Date(row.finishedAt) : null;
+    return [
+      (row.__uiIndex ?? index) + 1, row.adsPowerSerialNumber, row.email, row.cardNumber,
+      row.subscriptionType, row.state, row.detail, screenshotStatusText(row),
+      row.invoiceAccess ? '已下载' : invoiceStatusText(row),
+      finished && Number.isFinite(finished.getTime()) ? time.format(finished) : '',
+    ].map(value => String(value ?? ''));
+  })];
+}
+
 export function buildResultsRows(rows, states, pendingSubscriptionType = '') {
   const bitMode = rows.some(row => 'bitBrowserId' in row);
   const header = ['邮箱', '密码', '订阅类型', 'cpa', '2fa', bitMode ? '比特窗口 ID / 序号' : 'AdsPower编号', '任务状态', '失败原因', '截图状态', '结束时间', '2FA状态', 'CPA状态', '发票状态', '卡号'];
   const records = rows.map((row, index) => {
     const state = states[index] || {};
-    const screenshotStatus = state.screenshotUrl ? '已完成'
-      : state.screenshotError ? `未完成：${state.screenshotError}`
-      : state.screenshotStatus === 'skipped' ? '未勾选'
-      : state.additionalOptions?.includes('screenshot') ? '未完成' : '';
+    const screenshotStatus = screenshotStatusText(state);
     // 只导出本次流程读取的 Key，绝不从导入文件伪造；未确认启用时由独立状态列明确标记。
     return [row.email, row.password, state.subscriptionType || (state.executionMode==='additional'?'':pendingSubscriptionType), state.cpaJson || '', state.twoFactorKey || '',
       bitMode ? row.bitBrowserId : row.adsPowerSerialNumber, state.status || '待执行', state.reason || '', screenshotStatus, state.completedAt || '', twoFactorStatusText(state), cpaStatusText(state), invoiceStatusText(state), row.cardNumber];
