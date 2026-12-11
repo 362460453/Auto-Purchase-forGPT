@@ -31,14 +31,17 @@ export function scheduleHistoryRefresh() {
   timer = setTimeout(loadRecentHistory, 150);
 }
 export async function loadRecentHistory() {
-  const list = document.querySelector('#recent-jobs');
+  const lists = [
+    {element:document.querySelector('#recent-jobs'),renewal:false},
+    {element:document.querySelector('#recent-renewals'),renewal:true},
+  ].filter(list=>list.element);
   const current = ++version;
   try {
     const response = await fetch('/api/history', {cache:'no-store'});
     if (!response.ok) throw Error();
     const batches = await response.json();
     if (version !== current) return;
-    const cards = batches.map(batch => {
+    const card = batch => {
       const link = element('a', '', 'history-card');
       link.href = '/history.html?job=' + encodeURIComponent(batch.id);
       link.target = '_blank';
@@ -49,11 +52,14 @@ export async function loadRecentHistory() {
       link.append(element('strong', title), badge, element('span', counts(batch)),
         element('small', time(batch.started) + ' · ' + batch.id.slice(0,8)));
       return link;
-    });
-    list.replaceChildren(...cards);
-    if (!cards.length) list.textContent = '暂无任务记录';
+    };
+    for (const list of lists) {
+      const cards = batches.filter(batch=>(batch.taskMode==='renewal')===list.renewal).map(card);
+      list.element.replaceChildren(...cards);
+      if (!cards.length) list.element.textContent = '暂无任务记录';
+    }
   } catch {
-    if (version === current) list.textContent = '读取任务历史失败，请稍后重试';
+    if (version === current) for (const list of lists) list.element.textContent = '读取任务历史失败，请稍后重试';
   }
 }
 

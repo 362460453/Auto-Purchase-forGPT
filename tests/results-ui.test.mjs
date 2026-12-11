@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { buildResultsExcel } from '../public/task-excel.js';
+import { parseCsv } from '../public/csv.js';
 import '../public/vendor/exceljs-4.4.0.min.js';
 import { buildResultsRows, twoFactorStatusText, cpaStatusText, invoiceStatusText } from '../public/task-export.js';
 
@@ -24,7 +25,7 @@ function uiFixture() {
   const options = [{name:'additionalOptions', value:'2fa', checked:true}];
   const reads = [];
   const context = vm.createContext({
-    buildResultsRows, buildResultsExcel:(...args)=>buildResultsExcel(...args, {ExcelJS:globalThis.ExcelJS}), twoFactorStatusText, cpaStatusText, invoiceStatusText, console, setTimeout, Blob,
+    parseCsv, buildResultsRows, buildResultsExcel:(...args)=>buildResultsExcel(...args, {ExcelJS:globalThis.ExcelJS}), twoFactorStatusText, cpaStatusText, invoiceStatusText, console, setTimeout, Blob,
     URL:{createObjectURL:blob => {downloaded = blob; return 'blob:fixture';}, revokeObjectURL(){}},
     localStorage:{getItem:() => null, setItem:() => {throw Error('不应写入设置');}},
     document:{querySelector:element, querySelectorAll:selector => selector === 'input[name="additionalOptions"]:checked' ? options : [],

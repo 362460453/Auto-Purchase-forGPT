@@ -1,4 +1,3 @@
-import { mkdir, writeFile } from 'node:fs/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import { startAdsPowerProfile, stopAdsPowerProfile } from './adspower.mjs';
@@ -6,7 +5,7 @@ import { startBitBrowserProfile, stopBitBrowserProfile } from './bitbrowser.mjs'
 import { startGoogleIncognitoBrowser, stopGoogleIncognitoBrowser } from './google-incognito.mjs';
 import { inspectLatestInvoice, inspectInvoiceDownload, downloadInvoicePdf } from './invoice.mjs';
 import { inspectBillingProof, setBillingBrowserZoom, readBillingBrowserZoom } from './billing-proof.mjs';
-import { screenshotDirectory } from '../temp-screenshots.mjs';
+import { writeTemporaryScreenshot } from '../temp-screenshots.mjs';
 import { resolveProSelection, inspectPersonalPlanType, inspectPricingPage, inspectPricingNavigation, inspectProPricingCard, inspectProCheckoutOptions, inspectProCheckout, inspectCheckoutSubmitButton } from './pro-plans.mjs';
 import { resolveAdditionalOptions, completePostPurchase, initialPostPurchaseResult, interruptedPostPurchaseResult } from './post-purchase.mjs';
 import { inspectAuthenticator, configureAuthenticator } from './two-factor.mjs';
@@ -14,11 +13,13 @@ import { createEmailVerificationDriver, verifyEmailChallenge } from './email-ver
 import { exportCodexCredential } from './codex-oauth.mjs';
 import { createCodexDriver, inspectLoginInput } from './codex-driver.mjs';
 import { waitForSubscriptionPayment } from './payment-wait.mjs';
+import { payRenewalInvoice } from './renewal.mjs';
 import { LOGIN_SELECTORS, inspectLoginPage, inspectProfileMenu, loginStateKind, assertLoginState } from './login-state.mjs';
 
 export const PRODUCTS = ['Pro'];
 
 const DOM_POLL_MILLISECONDS = 250;
+const SETTINGS_POLL_MILLISECONDS = 1000;
 const CHECKOUT_WAIT_MILLISECONDS = 45000;
 // 以下等待参数只供未进入任务上下文的旧调用兼容；正式任务中的所有等待均使用同一个整行截止时间。
 const PRO_CARD_WAIT_MILLISECONDS = 60000;
@@ -236,7 +237,7 @@ async function evaluate(client, expression, awaitPromise = false, commandTimeout
   return result.result?.value;
 }
 
-async function waitForValue(readValue, acceptValue, timeoutMilliseconds, timeoutMessage) {
+async function waitForValue(readValue, acceptValue, timeoutMilliseconds, timeoutMessage, pollMilliseconds = DOM_POLL_MILLISECONDS) {
   const deadline = waitDeadline(timeoutMilliseconds);
   let lastValue;
   while (Date.now() <= deadline) {
@@ -244,7 +245,7 @@ async function waitForValue(readValue, acceptValue, timeoutMilliseconds, timeout
     lastValue = await readValue();
     assertTaskActive();
     if (acceptValue(lastValue)) return lastValue;
-    await sleep(DOM_POLL_MILLISECONDS);
+    await sleep(pollMilliseconds);
   }
   if (taskWaitScope.getStore()) throw new Error(ROW_TIMEOUT_MESSAGE);
   throw new Error(`${timeoutMessage}${lastValue ? `；页面状态：${JSON.stringify(lastValue)}` : ''}`);
@@ -271,7 +272,8 @@ async function clickExactText(client, text, options = {}) {
       const candidates = [...document.querySelectorAll(${JSON.stringify(selector)})]
         .map((node) => {
           const label = normalize(node.innerText || node.textContent || node.getAttribute('aria-label'));
-          if (node.disabled || !visible(node) || !labels.includes(label)) return null;
+          const disabled = node.disabled || (${Boolean(options.retryNavigation)} && node.getAttribute('aria-disabled') === 'true');
+          if (disabled || !visible(node) || !labels.includes(label)) return null;
           const rect = node.getBoundingClientRect();
           if (${Boolean(options.retryNavigation)} && (rect.left + rect.width/2 < 0 || rect.left + rect.width/2 > innerWidth || rect.top + rect.height/2 < 0 || rect.top + rect.height/2 > innerHeight)) return null;
           if (${Boolean(options.retryNavigation)} && typeof document.elementFromPoint === 'function') {
@@ -329,27 +331,38 @@ async function clickExactText(client, text, options = {}) {
       await sleep(300);
     }
   }
+  const readWithRecovery = async () => {
+    const state = await readPoint();
+    if (!state?.point && await options.recoverNavigation?.()) return {navigationComplete:true};
+    return state;
+  };
   const firstState = await waitForValue(
-    readPoint,
-    (state) => state?.readyState === 'complete' && state?.point
+    readWithRecovery,
+    (state) => state?.navigationComplete || (state?.point
+      && (options.waitForPageLoad === false || state.readyState === 'complete')
       && state.point.x >= 0 && state.point.x <= state.viewport.width
-      && state.point.y >= 0 && state.point.y <= state.viewport.height,
+      && state.point.y >= 0 && state.point.y <= state.viewport.height),
     options.timeoutMilliseconds || 15000,
     options.timeoutMessage || `没有找到可点击的 ${text}`,
+    options.pollMilliseconds,
   );
+  if (firstState.navigationComplete) return;
   // 设置导航在水合时会插入菜单项；连续两次坐标稳定且仍在视口内才点击，不能复用移动前坐标。
   if (options.retryNavigation) {
     let previous = firstState.point;
+    const stabilityMilliseconds = options.stabilityMilliseconds || 600;
+    await sleep(stabilityMilliseconds);
     const point = await waitForValue(async () => {
-      await sleep(options.stabilityMilliseconds || 600);
-      const state = await readPoint(), current = state?.point;
+      const state = await readWithRecovery(), current = state?.point;
+      if (state?.navigationComplete) return state;
       const inside = current && current.x >= 0 && current.x <= state.viewport.width
         && current.y >= 0 && current.y <= state.viewport.height;
       const stable = inside && previous && Math.abs(previous.x-current.x)<=2 && Math.abs(previous.y-current.y)<=2;
       previous = inside ? current : null;
       return stable ? current : null;
-    }, Boolean, options.timeoutMilliseconds || 15000, `等待 ${text} 位置稳定`);
-    await mouseClick(client, point);
+    }, Boolean, options.timeoutMilliseconds || 15000, `等待 ${text} 位置稳定`,
+      options.pollMilliseconds ?? (stabilityMilliseconds + DOM_POLL_MILLISECONDS));
+    if (!point.navigationComplete) await mouseClick(client, point);
     return;
   }
   // 其他购买控件保留原有行为，设置导航的补点不能扩大到付款提交。
@@ -364,8 +377,11 @@ async function clickExactText(client, text, options = {}) {
   await mouseClick(client, clickPoint);
 }
 
-async function waitForNavigationTransition(confirmState, retryClick, timeoutMilliseconds, message, onStep = () => {},
-  retryMessage = '设置导航尚未跳转，已重新定位并补点一次，继续等待页面变化') {
+async function waitForNavigationTransition(confirmState, retryClick, timeoutMilliseconds, message, {
+  onStep = () => {},
+  retryMessage = '设置导航尚未跳转，已重新定位并补点一次，继续等待页面变化',
+  pollMilliseconds,
+} = {}) {
   const started = Date.now();
   let retried = false;
   // 8 秒只触发一次当前导航控件的补点，不是阶段超时；之后仍等待原整行截止时间。
@@ -380,17 +396,18 @@ async function waitForNavigationTransition(confirmState, retryClick, timeoutMill
       }
     }
     return false;
-  }, Boolean, timeoutMilliseconds, message);
+  }, Boolean, timeoutMilliseconds, message, pollMilliseconds);
 }
 
 async function clickAndConfirm(client, text, options, confirmState, confirmTimeoutMilliseconds, confirmMessage) {
   if (options.retryNavigation && await confirmState()) return true;
   await clickExactText(client, text, options);
   if (options.retryNavigation) return waitForNavigationTransition(confirmState, async () => {
+    if (await options.recoverNavigation?.()) return false;
     if (await confirmState()) return false;
     await clickExactText(client, text, options);
     return true;
-  }, confirmTimeoutMilliseconds, confirmMessage, options.onStep, options.retryMessage);
+  }, confirmTimeoutMilliseconds, confirmMessage, options);
   try {
     return await waitForValue(confirmState, Boolean, confirmTimeoutMilliseconds, confirmMessage);
   } catch (firstError) {
@@ -1775,6 +1792,35 @@ async function verifyExistingStripeBillingAddress(debugPort) {
 
 const ACCOUNT_SETTINGS_CONTROLS = '[role="menu"] button,[role="menu"] a,[role="menu"] [role="button"],[role="menuitem"]';
 
+function inspectSettingsBlankPoint() {
+  if (location.origin !== 'https://chatgpt.com' || document.readyState === 'loading'
+    || /^\/(auth|checkout|settings)(\/|$)/.test(location.pathname)) return null;
+  const dialogSelector = 'dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"]';
+  const interactive = 'a,button,input,select,textarea,label,summary,form,iframe,video,[role="button"],[role="link"],[role="menu"],[role="menuitem"],[role="radio"],[role="tab"],[contenteditable],[onclick],[tabindex]:not([tabindex="-1"])';
+  const dialogs = [...document.querySelectorAll(dialogSelector)].filter(node => {
+    const rect = node.getBoundingClientRect();
+    const style = getComputedStyle(node);
+    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+  }).map(node => node.getBoundingClientRect());
+  const points = [[.5,.15],[.86,.32],[.86,.65],[.5,.85],[.26,.35],[.26,.65]];
+  // 优先根据弹框边界找空白，最后检查页面中的空白位置。命中真实控件或弹框内容都不点击。
+  for (const rect of dialogs) {
+    points.unshift(
+      [(rect.left+rect.right)/(2*innerWidth),rect.top/(2*innerHeight)],
+      [(rect.right+innerWidth)/(2*innerWidth),(rect.top+rect.bottom)/(2*innerHeight)],
+      [(rect.left+rect.right)/(2*innerWidth),(rect.bottom+innerHeight)/(2*innerHeight)],
+    );
+  }
+  for (const [relativeX,relativeY] of points) {
+    const x = Math.round(relativeX*innerWidth), y = Math.round(relativeY*innerHeight);
+    if (x<2 || y<2 || x>=innerWidth-2 || y>=innerHeight-2
+      || dialogs.some(rect=>x>=rect.left && x<=rect.right && y>=rect.top && y<=rect.bottom)) continue;
+    const hit = document.elementFromPoint(x,y);
+    if (hit && !hit.closest(interactive) && !hit.closest(dialogSelector) && getComputedStyle(hit).cursor !== 'pointer') return {x,y};
+  }
+  return null;
+}
+
 async function readSettingsMenuState(page) {
   return evaluate(page, `(() => {
     const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
@@ -1807,15 +1853,11 @@ async function readBillingPanelState(page) {
   return evaluate(page, `(${inspectBillingProof.toString()})()`);
 }
 
-async function saveViewportScreenshot(page, fileName) {
+async function saveViewportScreenshot(page, email) {
   await page.command('Page.enable').catch(() => {});
   const result = await page.command('Page.captureScreenshot', { format: 'png', fromSurface: true });
   if (!result?.data) throw new Error('CDP 没有返回图片数据');
-  await mkdir(screenshotDirectory, { recursive: true });
-  const safeName = String(fileName || '').replace(/[^a-zA-Z0-9._-]/g, '');
-  if (!safeName.endsWith('.png')) throw new Error('截图文件名无效');
-  await writeFile(join(screenshotDirectory, safeName), Buffer.from(result.data, 'base64'));
-  return `/api/screenshots/${safeName}`;
+  return writeTemporaryScreenshot(email, Buffer.from(result.data, 'base64'));
 }
 
 async function ensureHomePageForBillingProof(page, debugPort, onStep = () => {}) {
@@ -1859,32 +1901,61 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
       && state.point.y >= 0 && state.point.y <= state.viewport.height;
     const readPoint = async () => (await readAdsPowerLoginState(homePage))?.profile;
     const menuOrSettings = async () => await readSettingsPageState(homePage) || await readSettingsMenuState(homePage);
+    let blankClicked = false;
+    let nextRecoveryAt = Date.now()+8000;
+    const clearObstruction = async () => {
+      // 8 秒用于判断导航受阻并触发一次空白点击，随后仍使用整行剩余时间等待设置打开。
+      if (blankClicked || Date.now()<nextRecoveryAt) return false;
+      nextRecoveryAt = Date.now()+2000;
+      const readBlank = () => evaluate(homePage,`(${inspectSettingsBlankPoint.toString()})()`);
+      const first = await readBlank();
+      if (!first) return false;
+      await sleep(250);
+      if (await readSettingsPageState(homePage)) return false;
+      const point = await readBlank();
+      if (!point || point.x!==first.x || point.y!==first.y) return false;
+      blankClicked = true;
+      onStep('设置导航受阻，点击弹框外的页面空白处');
+      await mouseClick(homePage,point);
+      return true;
+    };
     // 账号菜单已打开或 Settings 已由页面跳转时直接接续，避免再次点头像反而关掉菜单。
-    let previousPoint;
-    const entry = await waitForValue(async () => {
-      if (await menuOrSettings()) return {opened:true};
-      const state = await readPoint();
-      const point = validPoint(state) ? state.point : null;
-      const stable = point && previousPoint && Math.abs(point.x-previousPoint.x)<=2 && Math.abs(point.y-previousPoint.y)<=2;
-      previousPoint = point;
-      return stable ? {point} : null;
-    }, Boolean, PROFILE_AVATAR_WAIT_MILLISECONDS, '等待可点击且位置稳定的左下角头像');
-    if (!entry.opened) {
-      onStep('点击左下角头像，等待账号菜单');
-      await mouseClick(homePage, entry.point);
-      await waitForNavigationTransition(menuOrSettings, async () => {
+    const openMenu = async () => {
+      let previousPoint;
+      const entry = await waitForValue(async () => {
+        if (await menuOrSettings()) return {opened:true};
         const state = await readPoint();
-        if (!validPoint(state)) return false;
-        await sleep(250);
-        if (await menuOrSettings()) return false;
-        const stable = await readPoint();
-        if (!validPoint(stable) || Math.abs(state.point.x-stable.point.x)>2 || Math.abs(state.point.y-stable.point.y)>2) return false;
-        await mouseClick(homePage, stable.point);
-        return true;
-      }, PROFILE_AVATAR_WAIT_MILLISECONDS, '头像点击后等待 Settings 菜单', onStep);
-    }
+        const point = validPoint(state) ? state.point : null;
+        if (!point) await clearObstruction();
+        const stable = point && previousPoint && Math.abs(point.x-previousPoint.x)<=2 && Math.abs(point.y-previousPoint.y)<=2;
+        previousPoint = point;
+        return stable ? {point} : null;
+      }, Boolean, PROFILE_AVATAR_WAIT_MILLISECONDS, '等待可点击且位置稳定的左下角头像');
+      if (!entry.opened) {
+        onStep('点击左下角头像，等待账号菜单');
+        await mouseClick(homePage, entry.point);
+        await waitForNavigationTransition(menuOrSettings, async () => {
+          await clearObstruction();
+          if (await menuOrSettings()) return false;
+          const state = await readPoint();
+          if (!validPoint(state)) return false;
+          await sleep(250);
+          if (await menuOrSettings()) return false;
+          const stable = await readPoint();
+          if (!validPoint(stable) || Math.abs(state.point.x-stable.point.x)>2 || Math.abs(state.point.y-stable.point.y)>2) return false;
+          await mouseClick(homePage, stable.point);
+          return true;
+        }, PROFILE_AVATAR_WAIT_MILLISECONDS, '头像点击后等待 Settings 菜单', {
+          onStep,
+          pollMilliseconds: SETTINGS_POLL_MILLISECONDS,
+        });
+      }
+    };
+    await openMenu();
     if (await readSettingsPageState(homePage)) return attached;
 
+    blankClicked = false;
+    nextRecoveryAt = Date.now()+8000;
     onStep('点击 Settings');
     await clickAndConfirm(
       homePage,
@@ -1893,9 +1964,16 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
         alternateTexts: ['设置'],
         selector: ACCOUNT_SETTINGS_CONTROLS,
         retryNavigation: true, onStep,
+        recoverNavigation: async () => {
+          if (await clearObstruction()) await openMenu();
+          return readSettingsPageState(homePage);
+        },
         timeoutMilliseconds: 10000,
         timeoutMessage: '头像菜单里没有找到可点击的 Settings',
-        stabilityMilliseconds: 600,
+        // 首页资源慢不代表菜单不可用。每秒检查并复测坐标，按钮未出现时继续使用整行剩余时间。
+        waitForPageLoad: false,
+        pollMilliseconds: SETTINGS_POLL_MILLISECONDS,
+        stabilityMilliseconds: SETTINGS_POLL_MILLISECONDS,
       },
       () => readSettingsPageState(homePage),
       10000,
@@ -1909,7 +1987,7 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
   }
 }
 
-async function captureAccountBillingProof(page, { jobId, index, debugPort }, onStep = () => {}) {
+async function captureAccountBillingProof(page, { email, debugPort }, onStep = () => {}) {
   let extra = null;
   let homePage;
   try {
@@ -1947,8 +2025,7 @@ async function captureAccountBillingProof(page, { jobId, index, debugPort }, onS
       return false;
     }, Boolean, ROW_TIMEOUT_MILLISECONDS, '75% 缩放后，Billing email 邮箱内容或套餐尚未完整显示');
     onStep('75% 缩放下套餐与 Billing email 已显示，保存截图');
-    const fileName = `${jobId || 'job'}-${Number(index) || 0}.png`;
-    const screenshotUrl = await saveViewportScreenshot(homePage, fileName);
+    const screenshotUrl = await saveViewportScreenshot(homePage, email);
     return { screenshotUrl };
   } catch (error) {
     // 此时 Subscribe 已经成功，截图失败不能把任务打进失败重试列表，否则会重复扣款。
@@ -1957,6 +2034,17 @@ async function captureAccountBillingProof(page, { jobId, index, debugPort }, onS
   } finally {
     if (extra) extra.close();
   }
+}
+
+async function downloadHostedInvoice(browser, invoicePage, onStep) {
+  await invoicePage.command('Page.bringToFront');
+  onStep('点击下载发票，等待完整 PDF 下载');
+  const proof = await downloadInvoicePdf(browser,invoicePage,{
+    read:()=>evaluate(invoicePage,`(${inspectInvoiceDownload.toString()})()`),
+    wait:waitForValue,click:mouseClick,pause:sleep,assertActive:assertTaskActive,
+  });
+  onStep('发票 PDF 已下载');
+  return proof;
 }
 
 async function captureAccountInvoice(page, {debugPort}, onStep = () => {}) {
@@ -1989,11 +2077,8 @@ async function captureAccountInvoice(page, {debugPort}, onStep = () => {}) {
     await invoicePage.command('Page.enable');await invoicePage.command('Page.bringToFront');
     const response=await fetch(`http://127.0.0.1:${debugPort}/json/version`,{signal:taskWaitScope.getStore()?.signal});
     const endpoint=await response.json();browser=await connectCdp(endpoint.webSocketDebuggerUrl);
-    stage='下载发票 PDF';onStep('点击 Download invoice，等待完整 PDF 下载');
-    const proof=await downloadInvoicePdf(browser,invoicePage,{read:()=>evaluate(invoicePage,`(${inspectInvoiceDownload.toString()})()`),
-      wait:waitForValue,click:mouseClick,pause:sleep,assertActive:assertTaskActive});
-    onStep('最新交易发票 PDF 已下载');
-    return proof;
+    stage='下载发票 PDF';
+    return await downloadHostedInvoice(browser,invoicePage,onStep);
   }catch(error){
     return{invoiceFileName:'',invoiceStatus:'failed',invoiceError:`${stage}失败：${isLoggedOutError(error) || /^发票/.test(error.message) ? error.message : '浏览器页面或下载连接未就绪，请单独重试'}`};
   }finally{
@@ -2423,12 +2508,12 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
 async function runPostPurchaseActions(page, profile, row, proofContext, onStep, onStatus) {
   const browserName = proofContext.rechargeType === 'bit' ? '比特浏览器' : 'AdsPower';
   return await completePostPurchase(proofContext.additionalOptions,
-      () => captureAccountBillingProof(page, { ...proofContext, debugPort: profile.debugPort }, onStep), onStep, {
+      () => captureAccountBillingProof(page, { email: row.email, debugPort: profile.debugPort }, onStep), onStep, {
         exportCpa: onProgress => exportCodexCredential(createCodexDriver({
           manager:page, debugPort:profile.debugPort, isActive:proofContext.isActive, onStep, onVerification:onStatus, browserName,
           connectCdp, getTargets, evaluate, mouseClick, clearFocusedField, typeWithKeyboard, dispatchKey, sleep,
         }), row, onProgress),
-        downloadInvoice: () => captureAccountInvoice(page, {debugPort:profile.debugPort}, onStep),
+        downloadInvoice: proofContext.downloadInvoice || (() => captureAccountInvoice(page, {debugPort:profile.debugPort}, onStep)),
         setupTwoFactor: onProgress => configureAccountTwoFactor(page, { ...proofContext, row, debugPort: profile.debugPort, browserName }, onStep, onProgress),
         onProgress: proofContext.onPostPurchaseProgress,
       });
@@ -2542,6 +2627,109 @@ export async function runAdditionalBatch({rows, additionalOptions, concurrency=1
     common.onEvent?.({type:'row_cancelled',index:uiIndex,purchase:false,message:`第 ${uiIndex+1} 条 / ${name} ${rows[index][field]}：排队任务已终止，未开始执行`});
   }
   return results;
+}
+
+export async function runRenewalBatch({rows, renewal, additionalOptions, concurrency, shouldStop, ...common}) {
+  if (!renewal) return runAdditionalBatch({rows,additionalOptions,concurrency,shouldStop,...common});
+  const {jobId,apiBase,apiKey,onEvent,registerRowControl} = common;
+  const results = await runWithConcurrency(rows,concurrency,async (row,index) => {
+    const serialNumber = row.adsPowerSerialNumber;
+    const prefix = `第 ${index+1} 条 / AdsPower ${serialNumber}：`;
+    const controller = new AbortController();
+    const deadline = Date.now()+ROW_TIMEOUT_MILLISECONDS;
+    let active = true;
+    let submitted = false;
+    let payment;
+    let proof = initialPostPurchaseResult(additionalOptions);
+    let page, settings, browser;
+    let stage = '启动 AdsPower';
+    const emit = (type,message,details={}) => onEvent({type,index,serialNumber,message:prefix+message,...details});
+    const step = message => { stage=message; if(active) emit('step_started',message); };
+    const stop = () => stopAdsPowerProfile({serialNumber,apiBase,apiKey});
+    const interruption = createRowInterruption({index,deadline,controller,registerRowControl,onInterrupt:error=>{
+      if (error.code === 'ROW_STOPPED') emit('row_stop_requested','正在终止本行');
+      active = false;
+    }});
+    emit('row_started',stage);
+    let terminal = 'row_succeeded';
+    let message = '没有待付账单，本行结束';
+    let paymentReviewRequired = false;
+    const work = runWithTaskBudget(async () => {
+      const profile = await startAdsPowerProfile({serialNumber,apiBase,apiKey,signal:controller.signal});
+      if (!active) { await stop(); return; }
+      step('打开账单');
+      page = await connectChatGptPage(profile.debugPort,{preferHome:true});
+      settings = await openAccountSettings(page,profile.debugPort,step);
+      const billing = settings.page;
+      if (!(await readBillingPanelState(billing)).billingOpen) {
+        await clickAndConfirm(billing,'Billing',{alternateTexts:['账单'],region:'left',stabilityMilliseconds:600},
+          async () => (await readBillingPanelState(billing)).billingOpen,20000,'账单设置尚未打开');
+      }
+      const ws = profile.browserWs || (await fetch(`http://127.0.0.1:${profile.debugPort}/json/version`,{
+        signal:controller.signal,
+      }).then(response=>response.json())).webSocketDebuggerUrl;
+      browser = await connectCdp(ws);
+      const result = await payRenewalInvoice(billing,row,{
+        browser,getTargets:()=>getTargets(profile.debugPort),connect:connectCdp,evaluate,wait:waitForValue,sleep,click:mouseClick,step,
+        fill:(client,selector,value,label)=>focusAndType(client,selector,value,{label,normalize:normalizeDigits,intervalMilliseconds:110}),
+        onSubmit:()=>{assertTaskActive();submitted=true;},
+        onPaid:async (result, invoicePage)=>{
+          if (!active) return;
+          payment=result;
+          message=`续费已付款 ${result.amount}`;
+          emit('row_payment_confirmed',message,{subscriptionType:result.subscriptionType,paymentConfirmed:true});
+          proof = await runPostPurchaseActions(billing,profile,row,{jobId,index,additionalOptions,
+            downloadInvoice:()=>downloadHostedInvoice(browser,invoicePage,step),
+            onPostPurchaseProgress:patch=>{
+              if (!active) return;
+              proof = patch;
+              emit('post_purchase_progress','续费附加结果已更新',patch);
+            },
+          },step,()=>{});
+        },
+      });
+      if (!result.paid) proof=initialPostPurchaseResult([]);
+    },()=>active,deadline,controller.signal);
+    try {
+      await Promise.race([work,interruption.wait]);
+    } catch (error) {
+      const declined = error.message === 'RENEWAL_DECLINED';
+      const known = /^(账单邮箱与导入|最上方待付账单|打开了多个新标签|待付账单需要本行|待付账单已变化|原待付账单已变化|Stripe 发票页面仍无法打开)/.test(error.message);
+      if (!payment) {
+        paymentReviewRequired = submitted && !declined;
+        terminal = paymentReviewRequired || error.code === 'ROW_STOPPED' ? 'row_cancelled' : 'row_failed';
+        message = paymentReviewRequired ? '付款已提交，结果待核实'
+          : declined ? '银行卡付款被拒绝'
+          : error.code === 'ROW_STOPPED' ? ROW_STOP_MESSAGE
+          : known ? error.message
+          : error.message === ROW_TIMEOUT_MESSAGE ? `${stage}超时，${ROW_TIMEOUT_MESSAGE}`
+          : /^CDP 连接.*关闭$/.test(error.message) ? `${stage}时浏览器连接已断开`
+          : `${stage}未完成，请检查窗口及账单页面`;
+      }
+      proof = interruptedPostPurchaseResult(proof,'续费任务已结束');
+    } finally {
+      interruption.finish();
+      active=false;
+      controller.abort();
+      browser?.close();
+      settings?.extra?.close();
+      page?.close();
+      // 启动请求被取消时 AdsPower 可能已打开窗口，仍按当前行编号请求关闭。
+      await stop();
+    }
+    const result = {index,status:payment ? 'paid' : terminal === 'row_succeeded' ? 'skipped'
+      : paymentReviewRequired ? 'review' : terminal === 'row_cancelled' ? 'cancelled' : 'failed',
+      paymentConfirmed:Boolean(payment),paymentReviewRequired,...proof};
+    if (payment && (proof.screenshotError || proof.invoiceError)) message += '，部分附加任务未完成';
+    emit(terminal,message,result);
+    return result;
+  },shouldStop);
+  return rows.map((row,index)=>{
+    if (results[index]) return results[index];
+    const message = `第 ${index+1} 条 / AdsPower ${row.adsPowerSerialNumber}：排队任务已终止`;
+    onEvent({type:'row_cancelled',index,message});
+    return {index,status:'cancelled'};
+  });
 }
 
 async function runWithConcurrency(rows, concurrency, worker, shouldStop = () => false) {

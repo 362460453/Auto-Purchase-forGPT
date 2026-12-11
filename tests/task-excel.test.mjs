@@ -109,10 +109,14 @@ test('截图加载只读取本地 PNG，拒绝外部路径、失败响应和损�
   assert.deepEqual(loaded.bytes, bytes);
   assert.equal(calls[0].options.redirect, 'error');
   assert.equal(calls[0].options.cache, 'no-store');
-  for (const url of ['https://example.invalid/x.png','//example.invalid/x.png','/api/screenshots/../x.png','/api/screenshots/x.png?token=secret']) {
+  const namedScreenshot = '/api/screenshots/fixture%2Btag%40example.invalid_2026-12-11_15-03-09.png';
+  assert.deepEqual((await loadExportScreenshot(namedScreenshot)).bytes, bytes);
+  assert.equal(calls[1].url, namedScreenshot);
+  for (const url of ['https://example.invalid/x.png','//example.invalid/x.png','/api/screenshots/../x.png',
+    '/api/screenshots/..%2fx.png','/api/screenshots/..%5cx.png','/api/screenshots/x.png?token=secret']) {
     await assert.rejects(loadExportScreenshot(url), /路径/);
   }
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   status=404;
   await assert.rejects(loadExportScreenshot('/api/screenshots/fixture.png'), /不可用/);
   status=200;body=new TextEncoder().encode('<html>Error</html>');

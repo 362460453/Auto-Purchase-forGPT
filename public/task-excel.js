@@ -10,7 +10,8 @@ function exportError(message) {
 
 export async function loadExportScreenshot(url) {
   // 只读取当前服务生成的 PNG，不跟随外部重定向，也不使用远程图片链接代替内嵌图片。
-  if (!/^\/api\/screenshots\/[a-zA-Z0-9._-]+\.png$/.test(url)) throw new Error('截图路径无效');
+  if (!/^\/api\/screenshots\/(?:[a-zA-Z0-9._~!'()*-]|%[0-9a-fA-F]{2})+\.png$/.test(url)
+    || /%(?:2f|5c)/i.test(url)) throw new Error('截图路径无效');
   // 图片读取是本地文件操作，15 秒无响应则标明图片缺失，避免整份结果无法导出。
   const response = await fetch(url, {cache:'no-store', redirect:'error', signal:AbortSignal.timeout(15000)});
   if (!response.ok) throw new Error('截图不可用');

@@ -187,6 +187,112 @@ test('设置导航坐标连续移动时等待稳定后再点，不点击旧坐�
  assert.equal(reads,4);assert.equal(clicked.y,380);
 });
 
+test('每秒检查设置按钮，慢加载继续等待，按钮可点且位置稳定才打开', async () => {
+  for (const appearsAt of [12000, Infinity]) {
+    let clock = 0;
+    let opened = false;
+    const checks = [];
+    const clicks = [];
+    const context = vm.createContext({
+      AsyncLocalStorage,
+      AbortController,
+      Date: {now: () => clock},
+      setTimeout: (callback, milliseconds) => {
+        clock += milliseconds;
+        callback();
+      },
+    });
+    vm.runInContext(source, context);
+    const page = {command: async () => ({})};
+    const settings = {
+      innerText: 'Settings',
+      getAttribute: (name) => name === 'aria-disabled' && clock === appearsAt ? 'true' : null,
+      getBoundingClientRect: () => ({left: 30, top: 620, width: 160, height: 40}),
+      contains: () => false,
+    };
+    context.ensureHomePageForBillingProof = async () => ({page});
+    context.readSettingsPageState = async () => opened;
+    context.readSettingsMenuState = async () => true;
+    context.evaluate = async (_page, expression) => {
+      if (expression.includes('inspectSettingsBlankPoint')) return null;
+      checks.push(clock);
+      return vm.runInNewContext(expression, {
+        innerWidth: 1200,
+        innerHeight: 800,
+        getComputedStyle: () => ({visibility: 'visible'}),
+        document: {
+          readyState: 'loading',
+          querySelectorAll: () => clock < appearsAt ? [] : [settings],
+          elementFromPoint: () => clock === appearsAt + 1000 ? {} : settings,
+        },
+      });
+    };
+    context.mouseClick = async (_page, {x, y}) => {
+      assert.equal(x, 110);
+      assert.equal(y, 640);
+      clicks.push(clock);
+      opened = true;
+    };
+
+    const deadline = 16000;
+    const run = context.runWithTaskBudget(() => context.openAccountSettings(page, 1), () => true, deadline);
+    if (appearsAt === Infinity) {
+      await assert.rejects(run, /超过 10 分钟/);
+      assert.equal(clock, deadline);
+      assert.deepEqual(clicks, []);
+    } else {
+      await run;
+      assert.deepEqual(clicks, [15000]);
+    }
+    assert.deepEqual(checks, Array.from({length: 16}, (_, index) => index * 1000));
+  }
+});
+
+test('头像或设置被弹框挡住、以及首次点设置无效时，点击空白后继续打开设置',async()=>{
+  for (const stall of ['avatar','settings','transition']) {
+    let clock=0, obstructed=stall!=='transition', menu=stall!=='avatar', opened=false;
+    const actions=[];
+    const context=vm.createContext({AsyncLocalStorage,AbortController,Date:{now:()=>clock},
+      setTimeout:(fn,ms)=>{clock+=ms;fn();}});
+    vm.runInContext(source,context);
+    const page={command:async()=>({})};
+    const viewport={width:1200,height:800};
+    context.ensureHomePageForBillingProof=async()=>({page});
+    context.readSettingsPageState=async()=>opened;
+    context.readSettingsMenuState=async()=>menu;
+    context.readAdsPowerLoginState=async()=>({profile:{viewport,point:obstructed?null:{x:24,y:700}}});
+    context.evaluate=async(_page,expression)=>{
+      if(expression.includes('inspectSettingsBlankPoint'))return obstructed?{x:700,y:400}:null;
+      return {readyState:'complete',viewport,point:menu&&!obstructed?{x:110,y:650}:null};
+    };
+    context.mouseClick=async(_page,{x})=>{
+      if(x===700){actions.push('空白');obstructed=false;menu=false;return;}
+      if(x===24){actions.push('头像');menu=true;return;}
+      actions.push('设置');
+      if(stall==='transition'&&actions.length===1){obstructed=true;return;}
+      opened=true;
+    };
+    await context.runWithTaskBudget(()=>context.openAccountSettings(page,1),()=>clock<600000,600000);
+    assert.deepEqual(actions,stall==='transition'?['设置','空白','头像','设置']:['空白','头像','设置']);
+  }
+});
+
+test('空白点击避开弹框和交互控件，视口没有安全空白时跳过',()=>{
+  const context=vm.createContext({AsyncLocalStorage,AbortController});
+  vm.runInContext(source,context);
+  const rect={left:200,top:100,right:700,bottom:550,width:500,height:450};
+  const modal={getBoundingClientRect:()=>rect};
+  const blank={closest:()=>null};
+  const control={closest:()=>control};
+  let allowBlank=true;
+  Object.assign(context,{location:{origin:'https://chatgpt.com',pathname:'/'},innerWidth:900,innerHeight:700,
+    getComputedStyle:()=>({visibility:'visible',display:'block',cursor:'auto'}),
+    document:{readyState:'complete',querySelectorAll:()=>[modal],elementFromPoint:(x,y)=>allowBlank&&x>700?blank:control}});
+  assert.ok(context.inspectSettingsBlankPoint().x>700);
+  allowBlank=false;
+  assert.equal(context.inspectSettingsBlankPoint(),null);
+});
+
 test('ChatGPT 登录注册路由和未找到账号会立即报未登录，验证页仍提示人工处理', () => {
   const read = (path, text, origin='https://chatgpt.com', showEmail=false, showCode=false) => vm.runInNewContext(
     `(${inspectLoginPage})(${JSON.stringify(LOGIN_SELECTORS)})`, {

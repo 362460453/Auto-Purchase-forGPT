@@ -2,12 +2,52 @@
 .choices{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px}
 .choices label{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600;white-space:nowrap}
 .choices>label{flex:0 0 auto}
+.task-mode {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(2, 1fr);
+  isolation: isolate;
+  margin: 0 0 10px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #dce3dc;
+}
+.task-mode input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.task-mode label {
+  position: relative;
+  z-index: 1;
+  padding: 6px 20px;
+  border-radius: 6px;
+  color: #4c5e53;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+}
+.task-mode input:checked + label { color: var(--ink); }
+.task-mode input:focus-visible + label { outline: 2px solid #55705b; outline-offset: -2px; }
+.task-mode-thumb {
+  position: absolute;
+  inset: 3px auto 3px 3px;
+  width: calc(50% - 3px);
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 1px 2px #17201f1f;
+  transition: transform 180ms ease;
+}
+#task-mode-renewal:checked ~ .task-mode-thumb { transform: translateX(100%); }
+@media (prefers-reduced-motion: reduce) { .task-mode-thumb { transition: none; } }
+#renewal-panel { display: none; }
+.shell:has(#task-mode-renewal:checked) :is(#purchase-panel, #purchase-footer) { display: none; }
+.shell:has(#task-mode-renewal:checked) #renewal-panel { display: block; }
+#renewal-status { color: var(--muted); font-size: 12px; }
 .choices select,.concurrency input{height:32px;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;font:inherit;font-weight:400}
 #recharge-type{width:132px}#product{width:66px}#billing-state{width:178px}
 .choices .file-control{min-width:0;max-width:100%}
-#csv-file{width:218px;min-width:0;max-width:100%;font-size:12px;color:var(--muted)}
-#csv-file::file-selector-button{height:32px;margin-right:8px;padding:5px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);font:inherit;cursor:pointer}
-#csv-file:disabled::file-selector-button{cursor:not-allowed;opacity:.4}
+.file-control input{width:218px;min-width:0;max-width:100%;font-size:12px;color:var(--muted)}
+.file-control input::file-selector-button{height:32px;margin-right:8px;padding:5px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);font:inherit;cursor:pointer}
+.file-control input:disabled::file-selector-button{cursor:not-allowed;opacity:.4}
 #download-template{color:var(--ink);font-size:12px;text-underline-offset:3px;white-space:nowrap}
 .concurrency input{width:56px}
 .file-name{color:var(--muted);font-size:11px;margin:7px 0 0;overflow-wrap:anywhere}
@@ -66,7 +106,7 @@ html, #task-table-wrap { overscroll-behavior-x: none; }
 .additional-options input{margin:0}
 .additional-options p{margin:0;color:var(--muted);font-size:11px}
 .export-actions{display:flex;align-items:center;gap:12px}
-@media(max-width:600px){header h1{font-size:20px}.header-actions{gap:10px}.header-actions>span{display:none}.panel{padding:12px}.choices{gap:8px 12px}#csv-file{width:206px}.choices fieldset{flex:0 1 auto}.additional-options{gap:6px 12px}.main-actions{gap:6px}}
+@media(max-width:600px){header h1{font-size:20px}.header-actions{gap:10px}.header-actions>span{display:none}.panel{padding:12px}.choices{gap:8px 12px}.file-control input{width:206px}.choices fieldset{flex:0 1 auto}.additional-options{gap:6px 12px}.main-actions{gap:6px}}
 
 .row-additional{margin-left:4px;padding:4px 6px}.row-additional:not(:disabled){background:#edf4e3}
 

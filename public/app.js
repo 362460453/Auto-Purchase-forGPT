@@ -1,6 +1,7 @@
 import { loadRecentHistory, scheduleHistoryRefresh, rememberHistoryRows } from './task-history.js';
 import { twoFactorStatusText, cpaStatusText, invoiceStatusText } from './task-export.js';
 import { buildResultsExcel } from './task-excel.js';
+import { parseCsv } from './csv.js';
 
 const $ = (selector) => document.querySelector(selector);
 const csvColumns = {
@@ -64,31 +65,6 @@ const givenNames = ['James', 'Michael', 'Robert', 'David', 'William', 'John', 'D
 const familyNames = ['Smith', 'Johnson', 'Williams', 'Brown', 'Jones', 'Miller', 'Davis', 'Wilson', 'Anderson', 'Taylor', 'Thomas', 'Moore', 'Martin', 'Jackson', 'Thompson', 'White', 'Harris', 'Clark', 'Lewis', 'Walker', 'Hall', 'Allen', 'Young', 'King', 'Wright', 'Scott', 'Green', 'Baker', 'Adams', 'Nelson', 'Hill', 'Ramirez', 'Campbell', 'Mitchell', 'Roberts', 'Carter', 'Phillips', 'Evans', 'Turner', 'Parker'];
 
 function escapeHtml(value) { return String(value).replace(/[&<>"']/g, (character) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character])); }
-function parseCsv(text) {
-  const records = [];
-  let record = [];
-  let field = '';
-  let quoted = false;
-  for (let index = 0; index < text.length; index += 1) {
-    const character = text[index];
-    if (character === '"') {
-      if (quoted && text[index + 1] === '"') { field += '"'; index += 1; }
-      else quoted = !quoted;
-    } else if (character === ',' && !quoted) {
-      record.push(field.trim()); field = '';
-    } else if ((character === '\n' || character === '\r') && !quoted) {
-      if (character === '\r' && text[index + 1] === '\n') index += 1;
-      record.push(field.trim()); field = '';
-      if (record.some(Boolean)) records.push(record);
-      record = [];
-    } else {
-      field += character;
-    }
-  }
-  if (quoted) throw new Error('CSV 存在未闭合的双引号');
-  if (field || record.length) { record.push(field.trim()); if (record.some(Boolean)) records.push(record); }
-  return records;
-}
 function csvRows(text, type) {
   const records = parseCsv(text);
   const header = (records.shift() || []).map((value, index) => index === 0 ? value.replace(/^\uFEFF/, '') : value);
@@ -381,6 +357,10 @@ const events = new EventSource('/api/events');
 events.onmessage = (event) => {
   const payload = JSON.parse(event.data);
   if (['job_started','row_payment_confirmed','row_cancelled','row_failed','row_succeeded','additional_finished','job_finished','job_failed'].includes(payload.type)) scheduleHistoryRefresh();
+  if (payload.taskMode === 'renewal') {
+    document.dispatchEvent(new CustomEvent('renewal-event',{detail:payload}));
+    return;
+  }
   // 未启动任务的新导入只更新历史列表，其他批次的事件不能把当前行标成已付款。
   if (payload.jobId && (activeResultAccess ? payload.jobId !== activeResultAccess.jobId : !jobRunning)) return;
   $('#activity').textContent = payload.message || (payload.type === 'job_finished' ? '本批任务已结束' : '');

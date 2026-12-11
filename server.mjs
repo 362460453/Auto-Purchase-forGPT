@@ -3,14 +3,14 @@ import {createTaskHistory} from './src/task-history.mjs';
 import {appendFile, mkdir, readFile, readdir} from 'node:fs/promises';
 import {extname, isAbsolute, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {runUpgradeJob, runAdditionalJob, runAdditionalBatch} from './src/automation/gpt-upgrade.mjs';
+import {runUpgradeJob, runAdditionalJob, runAdditionalBatch, runRenewalBatch} from './src/automation/gpt-upgrade.mjs';
 import {resolveBitBrowserWindowIds} from './src/automation/bitbrowser.mjs';
 import {resolveProSelection} from './src/automation/pro-plans.mjs';
 import {resolveAdditionalOptions} from './src/automation/post-purchase.mjs';
 import {createPaidProfiles} from './src/paid-profiles.mjs';
 import {createJobResults} from './src/job-results.mjs';
 import {invoiceDirectory} from './src/automation/invoice.mjs';
-import {screenshotDirectory, clearTemporaryScreenshots} from './src/temp-screenshots.mjs';
+import {screenshotDirectory, isTemporaryScreenshotName, clearTemporaryScreenshots} from './src/temp-screenshots.mjs';
 
 const projectDirectory = fileURLToPath(new URL('.', import.meta.url));
 const root = join(projectDirectory, 'public');
@@ -52,6 +52,7 @@ function persistedEvent(payload) {
     index: Number.isInteger(payload.index) ? payload.index : undefined,
     message: payload.message,
     ...(payload.rechargeType === 'bit' ? {rechargeType:'bit'} : {}),
+    ...(payload.taskMode === 'renewal' ? {taskMode:'renewal'} : {}),
   };
   if (payload.type === 'row_payment_confirmed' || payload.paymentReviewRequired) {
     event.serialNumber = payload.serialNumber; event.subscriptionType = payload.subscriptionType;
@@ -109,6 +110,28 @@ const publish = (payload) => {
   void appendEventLog(event).catch((error) => console.error(`写入任务日志失败：${error.message}`));
 };
 
+function beginJob(busyKeys, labels = {}) {
+  if (busyKeys.some(key => busyProfiles.has(key))) throw new Error('该 Profile 正在执行任务，请等待结束');
+  const jobId = crypto.randomUUID();
+  const resultToken = privateResults.create(jobId);
+  const job = {stopped:false, rowControls:new Map(), taskMode:labels.taskMode};
+  jobs.set(jobId,job);
+  busyKeys.forEach(key=>busyProfiles.add(key));
+  const onEvent = payload => publish({jobId,...labels,...payload});
+  return {
+    jobId,resultToken,onEvent,shouldStop:()=>job.stopped,
+    registerRowControl(index,stop) {
+      job.rowControls.set(index,stop);
+      return ()=>{if(job.rowControls.get(index)===stop)job.rowControls.delete(index);};
+    },
+    track(work) {
+      work.then(results=>onEvent({type:'job_finished',results}))
+        .catch(()=>onEvent({type:'job_failed',message:'任务执行异常，请检查当前附加结果及浏览器状态'}))
+        .finally(()=>{jobs.delete(jobId);busyKeys.forEach(key=>busyProfiles.delete(key));});
+    },
+  };
+}
+
 http.createServer(async (request, response) => {
   try {
     await handleRequest(request, response);
@@ -157,6 +180,35 @@ async function handleRequest(request, response) {
   if (request.method === 'GET' && request.url === '/api/paid-profiles') {
     response.setHeader('Cache-Control', 'no-store');
     send(response, 200, paidProfiles.list());
+    return;
+  }
+  if (request.method === 'POST' && request.url === '/api/renewals') {
+    try {
+      const {rows:inputRows, options, concurrency=1, apiBase, apiKey} = await parseBody(request);
+      if (!Array.isArray(inputRows) || !inputRows.length || inputRows.length>100) throw new Error('请导入 1–100 条续费任务');
+      if (!Array.isArray(options) || !options.length || options.some(option=>!['renewal','screenshot','invoice'].includes(option))) {
+        throw new Error('请选择续费、截图或下载发票');
+      }
+      if (!Number.isInteger(concurrency) || concurrency<1 || concurrency>10) throw new Error('并发数须为 1–10 的整数');
+      const renewal = options.includes('renewal');
+      const additionalOptions = resolveAdditionalOptions(options.filter(option=>option!=='renewal'));
+      const rows = inputRows.map((source,index)=>{
+        const row = {adsPowerSerialNumber:String(source?.adsPowerSerialNumber??'').trim(),email:String(source?.email??'').trim(),__uiIndex:index};
+        if (!/^\d+$/.test(row.adsPowerSerialNumber) || !/^[^\s@]+@[^\s@]+$/.test(row.email)) {
+          throw new Error(`第 ${index+1} 条任务的 AdsPower 编号或邮箱不正确`);
+        }
+        if (renewal) for (const field of ['cardNumber','expires_at','cvv']) row[field]=String(source[field]??'');
+        return row;
+      });
+      const keys = rows.map(row=>`ads:${row.adsPowerSerialNumber}`);
+      if (new Set(keys).size !== keys.length) throw new Error('同一批次不能重复使用同一个 AdsPower 编号');
+      const batch = beginJob(keys,{taskMode:'renewal'});
+      const historyRows = rows.map((row,index)=>({index,serial:row.adsPowerSerialNumber}));
+      batch.onEvent({type:'job_started',historyRows,historyTitle:'续费任务',message:`续费任务已启动：${rows.length} 条，并发 ${concurrency}`});
+      batch.track(runRenewalBatch({rows,renewal,additionalOptions,concurrency,...batch,
+        apiBase:apiBase||process.env.ADSPOWER_API_BASE,apiKey:apiKey||process.env.ADSPOWER_API_KEY}));
+      send(response,202,{jobId:batch.jobId,resultToken:batch.resultToken});
+    } catch (error) { send(response,400,{error:error.message}); }
     return;
   }
   if (request.method === 'POST' && ['/api/jobs', '/api/jobs/additional'].includes(request.url)) {
@@ -220,20 +272,11 @@ async function handleRequest(request, response) {
       if (new Set(serials).size !== serials.length) throw new Error('同一批次不能重复使用同一个 Profile');
       // 同一个浏览器窗口同一时间只允许一个批次使用。
       const busyKeys = serials.map(serial => `${rechargeType}:${serial}`);
-      if (busyKeys.some(key => busyProfiles.has(key))) throw new Error('该 Profile 正在执行任务，请等待结束');
-      const jobId = crypto.randomUUID();
-      const resultToken = privateResults.create(jobId);
-      const job = {stopped:false, rowControls:new Map()};
-      jobs.set(jobId, job);
-      busyKeys.forEach(key => busyProfiles.add(key));
-      const common = {jobId, rechargeType, apiBase, apiKey,
+      const batch = beginJob(busyKeys,browserEvent);
+      const {jobId,resultToken} = batch;
+      const common = {...batch, rechargeType, apiBase, apiKey,
         // 验证密码仅留在本批运行上下文，不加入任务结果、广播或磁盘日志。
-        verificationPassword: (additional ? input.option === '2fa' : input.additionalOptions.includes('2fa')) ? input.verificationPassword || '' : '',
-        onEvent:payload => publish({jobId, ...browserEvent, ...payload}),
-        registerRowControl:(index, stop) => {
-          job.rowControls.set(index, stop);
-          return () => { if (job.rowControls.get(index) === stop) job.rowControls.delete(index); };
-        }};
+        verificationPassword: (additional ? input.option === '2fa' : input.additionalOptions.includes('2fa')) ? input.verificationPassword || '' : ''};
       const optionNames = {screenshot:'截图',invoice:'发票',cpa:'CPA','2fa':'2FA'};
       const historyTitle = [...(purchase ? ['充值'] : []), ...(additional ? [input.option] : input.additionalOptions).map(key => optionNames[key])].join('、');
       // 批次清单只记录原行号和 Profile，便于还原尚未开始的账号。
@@ -244,11 +287,9 @@ async function handleRequest(request, response) {
         ? runAdditionalJob({...common, option:input.option, row:{[profileField]:input.row[profileField],
           email:input.row.email, __uiIndex:input.row.__uiIndex,
           ...(input.option==='2fa'&&input.row.mailAccess?{mailAccess:input.row.mailAccess}:{})}})
-        : purchase ? runUpgradeJob({...input, ...common, shouldStop:() => job.stopped})
-        : runAdditionalBatch({...common, rows:input.rows, additionalOptions:input.additionalOptions, concurrency:input.concurrency, shouldStop:()=>job.stopped});
-      work.then(results => publish({type:'job_finished',jobId,results}))
-        .catch(() => publish({type:'job_failed',jobId,message:'任务执行异常，请检查当前附加结果及浏览器状态'}))
-        .finally(() => { jobs.delete(jobId); busyKeys.forEach(key => busyProfiles.delete(key)); });
+        : purchase ? runUpgradeJob({...input,...common})
+        : runAdditionalBatch({...common,rows:input.rows,additionalOptions:input.additionalOptions,concurrency:input.concurrency});
+      batch.track(work);
       send(response, 202, {jobId, resultToken});
     } catch (error) { send(response, 400, {error:error.message}); }
     return;
@@ -272,7 +313,7 @@ async function handleRequest(request, response) {
     // 只停止领取排队任务，已经在跑的条目继续跑完，不强制关闭其他并发 Profile。
     let stopped = 0;
     for (const job of jobs.values()) {
-      if (!job.stopped) {
+      if (!job.stopped && job.taskMode !== 'renewal') {
         job.stopped = true;
         stopped += 1;
       }
@@ -281,15 +322,34 @@ async function handleRequest(request, response) {
     send(response, 202, {stopped});
     return;
   }
-  if (request.method === 'GET' && request.url.startsWith('/api/screenshots/')) {
-    const name = decodeURIComponent(request.url.slice('/api/screenshots/'.length).split('?')[0]);
-    if (!/^[a-zA-Z0-9._-]+$/.test(name) || !name.endsWith('.png')) {
-      sendText(response, 404, 'Not found');
+  const stopRenewal = /^\/api\/renewals\/([a-zA-Z0-9-]+)\/stop$/.exec(request.url);
+  if (request.method === 'POST' && stopRenewal) {
+    const jobId = stopRenewal[1];
+    const job = jobs.get(jobId);
+    const token = String(request.headers.authorization||'').replace(/^Bearer /,'');
+    if (job?.taskMode !== 'renewal' || !privateResults.read(jobId,token)) {
+      send(response,404,{error:'找不到正在执行的续费任务'});
       return;
     }
+    job.stopped=true;
+    send(response,202,{stopped:true});
+    return;
+  }
+  if (request.method === 'GET' && request.url.startsWith('/api/screenshots/')) {
     try {
+      const encodedName = request.url.slice('/api/screenshots/'.length).split('?')[0];
+      const name = decodeURIComponent(encodedName);
+      if (!isTemporaryScreenshotName(name)) {
+        sendText(response, 404, 'Not found');
+        return;
+      }
       const image = await readFile(join(screenshotDirectory, name));
-      sendText(response, 200, image, {'Content-Type':'image/png','Cache-Control':'no-store'});
+      const downloadName = encodeURIComponent(name).replace(/['()*]/g, character => `%${character.charCodeAt(0).toString(16)}`);
+      sendText(response, 200, image, {
+        'Content-Type':'image/png',
+        'Cache-Control':'no-store',
+        'Content-Disposition':`inline; filename*=UTF-8''${downloadName}`,
+      });
     } catch {
       sendText(response, 404, 'Not found');
     }

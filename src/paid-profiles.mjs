@@ -5,6 +5,7 @@ export function createPaidProfiles(events = []) {
   // 旧事件未区分供应商，一律按 AdsPower 恢复；比特窗口 ID 单独计入。
   const keyFor = (serial, type) => `${type === 'bit' ? 'bit' : 'ads'}:${String(serial).trim()}`;
   const capture = event => {
+    if (event.taskMode === 'renewal') return;
     if (event.type === 'row_cancelled' && event.paymentReviewRequired && event.serialNumber) {
       const serialNumber = String(event.serialNumber).trim();
       const key = keyFor(serialNumber, event.rechargeType);

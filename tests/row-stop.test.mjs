@@ -91,6 +91,54 @@ test('支付提交后终止只能记录待核实，明确支付成功后终止�
   }
 });
 
+test('续费终止只影响选中的运行行，保留已付款或待核实状态，其他任务继续',async()=>{
+  for (const stage of ['未提交','已提交','已付款']) {
+    const begun=gate(),other=gate(),next=gate();
+    const f=fixture({startAdsPowerProfile:async()=>({debugPort:1,browserWs:'fixture'})});
+    const page={close(){}};
+    f.context.connectChatGptPage=async()=>page;
+    f.context.openAccountSettings=async()=>({page});
+    f.context.readBillingPanelState=async()=>({billingOpen:true});
+    f.context.connectCdp=async()=>page;
+    f.context.payRenewalInvoice=async(_billing,input,options)=>{
+      if (input===target) {
+        if (stage!=='未提交') options.onSubmit();
+        if (stage==='已付款') await options.onPaid({paid:true,amount:'$200.00'},page);
+        begun.resolve();
+        return new Promise(()=>{});
+      }
+      if (input===parallel) await other.promise;
+      else next.resolve();
+      return {paid:false};
+    };
+    f.context.runPostPurchaseActions=async(_page,_profile,_row,proofContext)=>{
+      proofContext.onPostPurchaseProgress({screenshotUrl:'/proof.png',screenshotStatus:'completed',invoiceStatus:'pending'});
+      begun.resolve();
+      return new Promise(()=>{});
+    };
+    const [target,parallel,queued]=[row(0),row(1),row(2)];
+    const work=f.context.runRenewalBatch({...f.common,renewal:true,rows:[target,parallel,queued],concurrency:2,
+      additionalOptions:['screenshot','invoice']});
+    await begun.promise;
+    const stop=f.controls.get(0);
+    assert.equal(stop(),true);
+    assert.equal(stop(),false);
+    await next.promise;
+    assert.ok(f.controls.has(1));
+    assert.ok(!f.stops.includes(parallel.adsPowerSerialNumber));
+    other.resolve();
+    const [result]=await work;
+    assert.equal(result.status,{'未提交':'cancelled','已提交':'review','已付款':'paid'}[stage]);
+    assert.equal(result.paymentReviewRequired,stage==='已提交');
+    if (stage==='已付款') {
+      assert.equal(result.screenshotUrl,'/proof.png');
+      assert.equal(result.invoiceStatus,'failed');
+    }
+    assert.deepEqual(f.events.filter(event=>event.type==='row_stop_requested').map(event=>event.index),[0]);
+    assert.equal(f.controls.size,0);
+  }
+});
+
 test('独立截图 CPA 2FA 均可终止，保留本项已取得的秘密，不污染其他项或付款',async()=>{
   for(const option of ['screenshot','cpa','2fa']) {
     const begun=gate(),f=fixture();let closed=0;

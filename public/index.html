@@ -12,7 +12,14 @@
       <h1>批量升级 GPT</h1>
       <div class="header-actions"><span>仅本机使用</span><button id="settings-open" class="settings-button" type="button">设置</button></div>
     </header>
-    <section class="panel">
+    <fieldset class="task-mode" aria-label="任务模式">
+      <input id="task-mode-purchase" type="radio" name="task-mode" value="purchase" aria-controls="purchase-panel" autocomplete="off" checked>
+      <label for="task-mode-purchase">充值</label>
+      <input id="task-mode-renewal" type="radio" name="task-mode" value="renewal" aria-controls="renewal-panel" autocomplete="off">
+      <label for="task-mode-renewal">续费</label>
+      <span class="task-mode-thumb" aria-hidden="true"></span>
+    </fieldset>
+    <section id="purchase-panel" class="panel">
       <div class="choices">
         <label class="file-control" for="csv-file">任务文件<input id="csv-file" type="file" accept=".csv,text/csv"></label>
         <a id="download-template" href="#">下载模板</a>
@@ -41,7 +48,33 @@
       <div id="activity" role="status"></div>
       <section class="activity"><div class="list-head"><h2>最近任务</h2><button id="refresh-history" type="button" class="secondary">刷新</button></div><div id="recent-jobs" class="recent-jobs">正在读取任务历史…</div></section>
     </section>
-    <footer>先选择浏览器，再下载对应模板。比特浏览器的 bitBrowserId 可填窗口 ID 或序号，留空则按邮箱匹配。</footer>
+    <footer id="purchase-footer">先选择浏览器，再下载对应模板。比特浏览器的 bitBrowserId 可填窗口 ID 或序号，留空则按邮箱匹配。</footer>
+    <section id="renewal-panel" class="panel" aria-label="续费任务">
+      <div class="choices">
+        <label class="file-control" for="renewal-file">任务文件<input id="renewal-file" type="file" accept=".csv,text/csv"></label>
+        <label class="concurrency" for="renewal-concurrency">并发数<input id="renewal-concurrency" type="number" min="1" max="10" value="1"></label>
+      </div>
+      <fieldset class="additional-options">
+        <legend>执行选项（可多选）</legend>
+        <label><input type="checkbox" name="renewalOptions" value="renewal"> 续费</label>
+        <label><input type="checkbox" name="renewalOptions" value="screenshot"> 截图</label>
+        <label><input type="checkbox" name="renewalOptions" value="invoice"> 下载发票</label>
+      </fieldset>
+      <div class="main-actions">
+        <button id="renewal-start" type="button" disabled aria-describedby="renewal-status">启动所选任务</button>
+        <button id="renewal-stop" type="button" class="secondary-action" disabled>停止排队</button>
+        <span id="renewal-status" role="status">尚未选择文件</span>
+      </div>
+      <div id="renewal-list" class="table-wrap scrollable" hidden>
+        <table><thead><tr><th>AdsPower 编号</th><th>邮箱</th><th>卡号</th><th>状态</th><th>详情</th><th>操作</th><th>截图</th><th>发票</th></tr></thead>
+          <tbody id="renewal-rows"></tbody>
+        </table>
+      </div>
+      <section class="activity">
+        <div class="list-head"><h2>最近续费任务</h2><button id="renewal-refresh-history" type="button" class="secondary">刷新</button></div>
+        <div id="recent-renewals" class="recent-jobs">正在读取任务历史…</div>
+      </section>
+    </section>
   </main>
   <div id="reason-zoom" class="reason-zoom" role="dialog" aria-label="失败原因" hidden><div class="reason-actions"><strong>失败原因</strong><button id="copy-reason" type="button" class="secondary">复制全文</button></div><div id="reason-text"></div><div id="reason-copy-status" role="status"></div></div>
   <div id="screenshot-zoom" class="screenshot-zoom" hidden><img alt="Billing 截图"></div>
@@ -59,5 +92,6 @@
   </dialog>
   <script type="module" src="/task-scroll.js"></script>
   <script type="module" src="/app.js"></script>
+  <script type="module" src="/renewal.js"></script>
 </body>
 </html>

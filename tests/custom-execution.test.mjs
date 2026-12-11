@@ -61,13 +61,23 @@ test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加
       throw Error('邮箱未匹配到唯一窗口');
     });
   },
-  runUpgradeJob:async input=>{calls.push({kind:'purchase',input});return[];},runAdditionalJob:async input=>{calls.push({kind:'single',input});return[];},runAdditionalBatch:async input=>{calls.push({kind:'additional',input});return[];}});
+  runUpgradeJob:async input=>{calls.push({kind:'purchase',input});return[];},runAdditionalJob:async input=>{calls.push({kind:'single',input});return[];},runAdditionalBatch:async input=>{calls.push({kind:'additional',input});return[];},
+  runRenewalBatch:async input=>{calls.push({kind:'renewal',input});return[];}});
  await vm.runInContext(`(async()=>{${server}\nglobalThis.handle=handleRequest;globalThis.markPaid=(serial,rechargeType)=>paidProfiles.capture({type:'row_payment_confirmed',serialNumber:serial,rechargeType});globalThis.markReview=serial=>paidProfiles.capture({type:'row_cancelled',serialNumber:serial,paymentReviewRequired:true});})()`,c);
  async function request(input,url='/api/jobs'){
   let code,body;const req={method:'POST',url,headers:{},async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify(input));}};
   await c.handle(req,{writeHead:n=>code=n,end:text=>body=JSON.parse(text)});await new Promise(r=>setImmediate(r));return{code,body};
  }
  const row={adsPowerSerialNumber:'unrecorded',email:'fixture@example.invalid',__uiIndex:7,cardNumber:'DO-NOT-PASS',billingAddressLine1:'DO-NOT-PASS'};
+ const renewalRow={...row,adsPowerSerialNumber:'14443'};
+ assert.equal((await request({rows:[renewalRow],options:['invoice'],concurrency:2},'/api/renewals')).code,202);
+ assert.equal(calls.at(-1).kind,'renewal');
+ assert.equal(calls.at(-1).input.renewal,false);
+ assert.deepEqual(Object.keys(calls.at(-1).input.rows[0]),['adsPowerSerialNumber','email','__uiIndex']);
+ assert.equal((await request({rows:[renewalRow],options:['renewal']},'/api/renewals')).code,202);
+ assert.equal(calls.at(-1).input.renewal,true);
+ assert.equal(calls.at(-1).input.rows[0].cardNumber,renewalRow.cardNumber);
+ assert.equal((await request({rows:[renewalRow],options:['renewal'],concurrency:11},'/api/renewals')).code,400);
  assert.equal((await request({rows:[row],purchase:false,additionalOptions:['screenshot','invoice'],planAmount:'invalid'})).code,202);
  const addons=calls.at(-1);assert.equal(addons.kind,'additional');assert.deepEqual(Object.keys(addons.input.rows[0]),['adsPowerSerialNumber','email','__uiIndex']);
  assert.equal((await request({rows:[row],purchase:true,additionalOptions:[]})).code,202);assert.equal(calls.at(-1).kind,'purchase');
