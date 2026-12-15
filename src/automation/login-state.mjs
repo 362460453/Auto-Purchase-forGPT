@@ -66,12 +66,37 @@ export function inspectLoginPage(selectors, hasProfileMenu = false) {
   const signupButton = buttons.some(node => /^(Sign up(?: for free)?|Create (?:an )?account|注册|免费注册)$/i.test(label(node)));
   const ready = document.readyState !== 'loading';
   const profileMenu = hasProfileMenu || buttons.some((node) => /^(Open profile menu|打开个人资料菜单)$/i.test(node.getAttribute('aria-label') || ''));
-  const upgradeEntry = buttons.some((node) => {
-    const text = label(node);
-    const rect = node.getBoundingClientRect();
-    return /^(Claim offer|获取优惠)$/.test(text)
-      || (/^(Upgrade|Free offer|免费优惠)$/.test(text) && rect.left > innerWidth * 0.55 && rect.top < Math.min(220, innerHeight * 0.35));
-  });
+  // 登录判断和实际点击共用同一入口。左下角只认侧栏账号行中独立的升级按钮，不点头像或弹出菜单。
+  const readUpgradeEntry = () => {
+    if (!onChatGpt || location.pathname !== '/' || location.hash || document.visibilityState === 'hidden') return null;
+    const entries = [];
+    for (const node of buttons) {
+      const text = label(node);
+      if (!/^(Upgrade|Free offer|免费优惠|Claim offer|获取优惠)$/.test(text)
+        || node.disabled || node.getAttribute('aria-disabled') === 'true'
+        || node.closest('[role="menu"],[role="menuitem"],dialog,[role="dialog"],[aria-modal="true"],[aria-haspopup]')) continue;
+      const rect = node.getBoundingClientRect();
+      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+      if (x < 0 || x >= innerWidth || y < 0 || y >= innerHeight || !node.contains(document.elementFromPoint(x,y))) continue;
+      const topRight = rect.left > innerWidth * 0.55 && rect.top < Math.min(220, innerHeight * 0.35);
+      let region;
+      if (/^(Claim offer|获取优惠)$/.test(text)) region = 'any';
+      else if (topRight) region = 'top-right';
+      else {
+        if (text !== 'Upgrade' || rect.left >= Math.min(420, innerWidth * 0.45) || rect.bottom < innerHeight - 96) continue;
+        const row = node.closest('.sidebar-item');
+        if (!row?.closest('#app-shell-sidebar,aside') || !/(?:\bFree\b|免费版)/i.test(row.innerText)) continue;
+        region = 'account-row';
+      }
+      entries.push({text, region, point:{x,y}});
+    }
+    const unique = matches => matches.length === 1 ? matches[0] : null;
+    return unique(entries.filter(item => item.region === 'top-right' && item.text === 'Upgrade'))
+      || unique(entries.filter(item => item.region === 'account-row'))
+      || unique(entries.filter(item => item.region === 'top-right' && item.text !== 'Upgrade'))
+      || unique(entries.filter(item => item.region === 'any'));
+  };
+  const upgradeEntry = readUpgradeEntry();
   let error = '';
   // 只把认证页面的文案当作登录错误，避免历史对话里的同名文字误伤已登录账号。
   if (onAuth || loginRoute || onChatGpt && !profileMenu && !upgradeEntry) {
@@ -101,8 +126,9 @@ export function inspectLoginPage(selectors, hasProfileMenu = false) {
     manualVerification,
     hasEmailInput,
     hasPasswordInput,
+    upgradeEntry,
     home: onChatGpt && location.pathname === '/'
-      && (profileMenu || (!loginButton && !signupButton && upgradeEntry)),
+      && (profileMenu || (!loginButton && !signupButton && Boolean(upgradeEntry))),
   };
 }
 

@@ -63,11 +63,42 @@ export async function loadRecentHistory() {
   }
 }
 
+async function exportRenewalHistory(button, batch, columns, rows) {
+  if (button.disabled) return;
+  const status = document.querySelector('#history-export-status');
+  button.disabled = true;
+  status.textContent = '正在生成表格…';
+  try {
+    // 导出使用当前详情页的快照，自动刷新不影响正在生成的文件。
+    const {buildRenewalHistoryExcel} = await import('./task-excel.js');
+    const summary = [
+      ['任务', batch.title], ['批次编号', batch.id], ['批次状态', batch.status],
+      ['开始时间', time(batch.started)], ['结束时间', batch.ended ? time(batch.ended) : '—'],
+      ['总数', batch.total], ['完成', batch.completed], ['失败', batch.failed], ['取消', batch.cancelled],
+      ['付款待核实', batch.exceptions ?? 0], ['结果未确认', batch.unknown ?? 0],
+    ];
+    const blob = await buildRenewalHistoryExcel(summary, columns, rows);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    const stamp = time(batch.started).replace(/[/:]/g, '-').replace(' ', '_');
+    link.download = `续费记录_${stamp}_${batch.id.slice(0,8)}.xlsx`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    status.textContent = `已导出 ${rows.length} 条记录`;
+  } catch (error) {
+    status.textContent = error.exportMessage || '导出失败，请重试';
+  } finally {
+    button.disabled = false;
+  }
+}
+
 export async function loadHistoryDetail(id) {
   const heading = document.querySelector('#batch-title');
   const profileHeading = document.querySelector('#history-profile-heading');
   const summary = document.querySelector('#batch-summary');
   const body = document.querySelector('#history-rows');
+  const exportButton = document.querySelector('#history-export');
   try {
     const response = await fetch('/api/history/' + encodeURIComponent(id), {cache:'no-store'});
     if (!response.ok) throw Error(response.status === 404 ? '找不到该批次' : '读取任务记录失败');
@@ -81,15 +112,23 @@ export async function loadHistoryDetail(id) {
     heading.textContent = batch.title + ' · ' + time(batch.started);
     profileHeading.textContent = batch.rechargeType === 'bit' ? '比特窗口 ID / 序号' : 'AdsPower 编号';
     summary.textContent = [batch.status, counts(batch), '批次 ' + batch.id].join('　');
-    body.replaceChildren(...batch.rows.map(row => {
-      const tr = document.createElement('tr');
+    const rows = batch.rows.map(row => {
       const {email, cardNumber} = records[row.index] || {};
-      for (const text of [row.index + 1, row.serial || '—', email || legacyEmails[row.index] || '—', cardNumber || '—',
-        row.status, row.detail || '—', row.finished ? time(row.finished) : '—']) {
-        tr.append(element('td', text));
-      }
+      return [row.index + 1, row.serial || '—', email || legacyEmails[row.index] || '—', cardNumber || '—',
+        row.status, row.detail || '—', row.finished ? time(row.finished) : '—'];
+    });
+    body.replaceChildren(...rows.map(cells => {
+      const tr = document.createElement('tr');
+      tr.append(...cells.map(text => element('td', text)));
       return tr;
     }));
+    if (exportButton) {
+      exportButton.hidden = batch.taskMode !== 'renewal';
+      if (!exportButton.hidden) {
+        const columns = [...document.querySelectorAll('.history-detail thead th')].map(cell => cell.textContent);
+        exportButton.onclick = () => exportRenewalHistory(exportButton, batch, columns, rows);
+      }
+    }
     if (batch.status === '执行中') setTimeout(() => loadHistoryDetail(id), 2000);
   } catch (error) {
     summary.textContent = error.message || '读取任务记录失败';

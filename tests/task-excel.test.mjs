@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import '../public/vendor/exceljs-4.4.0.min.js';
-import {buildRenewalResultsExcel, buildResultsExcel, loadExportScreenshot, EXCEL_MIME} from '../public/task-excel.js';
+import {buildRenewalHistoryExcel, buildRenewalResultsExcel, buildResultsExcel, loadExportScreenshot, EXCEL_MIME} from '../public/task-excel.js';
 
 const ExcelJS = globalThis.ExcelJS;
 const bytes = new Uint8Array(await readFile(new URL('./fixtures/billing-export.png', import.meta.url)));
@@ -155,4 +155,24 @@ test('续费整表和单行保留原行号，账单截图内嵌，图片不可�
       assert.equal(sheet.getCell('I3').value, '未勾选');
     }
   }
+});
+
+test('续费历史工作簿保留批次信息与详情页的全部原始记录', async () => {
+  const summary = [['批次编号', 'fixture-renewal'], ['总数', 2], ['批次状态', '有异常']];
+  const columns = ['行号','AdsPower 编号','邮箱','卡号','执行结果','详情','结束时间'];
+  const rows = [
+    [2,'00142','first@example.invalid','0001234567890123456','已完成','续费已付款 $200.00','2026/12/11 15:38:00'],
+    [9,'00243','legacy@example.invalid','—','付款待核实','=文本保留\n请核实原账单','—'],
+  ];
+  const blob = await buildRenewalHistoryExcel(summary, columns, rows, {ExcelJS});
+  const workbook = await reopen(blob);
+  const metadata = workbook.getWorksheet('批次信息');
+  const detail = workbook.getWorksheet('续费明细');
+  assert.deepEqual(metadata.getRow(2).values.slice(1), summary[0]);
+  assert.equal(metadata.getCell('B3').value, '2');
+  assert.deepEqual(detail.getRow(1).values.slice(1), columns);
+  assert.deepEqual(detail.getRow(2).values.slice(1), rows[0].map(String));
+  assert.deepEqual(detail.getRow(3).values.slice(1), rows[1].map(String));
+  assert.equal(detail.getCell('D2').numFmt, '@');
+  assert.equal(detail.getCell('F3').formula, undefined);
 });

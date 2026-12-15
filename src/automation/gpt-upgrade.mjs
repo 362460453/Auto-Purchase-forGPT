@@ -170,23 +170,8 @@ function isChatGptHomeTarget(item) {
   return item?.type === 'page' && isChatGptHomeUrl(item.url) && item.webSocketDebuggerUrl;
 }
 
-async function connectChatGptPage(debugPort, options = {}) {
-  if (options.rechargeType === 'bit') return connectBitChatGptPage(debugPort, options.onStep);
-  const targets = await getTargets(debugPort);
-  const chatPages = targets.filter((item) => item.type === 'page' && /chatgpt\.com/i.test(item.url || ''));
-  const homePage = chatPages.find((item) => isChatGptHomeUrl(item.url));
-  const target = (options.preferHome && homePage)
-    || chatPages[0]
-    || targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
-  if (!target?.webSocketDebuggerUrl) throw new Error('浏览器没有可控制的页面');
-  return connectCdp(target.webSocketDebuggerUrl);
-}
-
-async function connectBitChatGptPage(debugPort, onStep = () => {}) {
-  onStep('查找比特窗口中的 ChatGPT 标签');
-  const listTargets = () => getTargets(debugPort).catch(() => null);
-  // 窗口先打开、调试标签随后就绪，等到能读取标签列表才决定是否新建。
-  const targets = await waitForValue(listTargets, Array.isArray, CHECKOUT_WAIT_MILLISECONDS, '比特窗口调试标签尚未就绪');
+// 充值优先使用当前窗口的首页，避免把其他页面地址中带有站名的链接当成目标标签。
+function preferredChatGptTarget(targets) {
   const chatGptPages = targets.filter(item => item.type === 'page' && item.webSocketDebuggerUrl).flatMap(item => {
     try {
       const url = new URL(item.url);
@@ -195,7 +180,30 @@ async function connectBitChatGptPage(debugPort, onStep = () => {}) {
       return [];
     }
   });
-  let target = (chatGptPages.find(tab => tab.isHome) || chatGptPages[0])?.item;
+  return (chatGptPages.find(tab => tab.isHome) || chatGptPages[0])?.item;
+}
+
+async function connectChatGptPage(debugPort, options = {}) {
+  if (options.rechargeType === 'bit') return connectBitChatGptPage(debugPort, options.onStep);
+  const targets = await getTargets(debugPort);
+  let target;
+  if (options.activate) target = preferredChatGptTarget(targets);
+  else {
+    const chatPages = targets.filter((item) => item.type === 'page' && /chatgpt\.com/i.test(item.url || ''));
+    target = (options.preferHome && chatPages.find(isChatGptHomeTarget)) || chatPages[0];
+  }
+  target ||= targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+  if (!target?.webSocketDebuggerUrl) throw new Error('浏览器没有可控制的页面');
+  const page = await connectCdp(target.webSocketDebuggerUrl);
+  return options.activate ? activateChatGptPage(page, options.onStep) : page;
+}
+
+async function connectBitChatGptPage(debugPort, onStep = () => {}) {
+  onStep('查找比特窗口中的 ChatGPT 标签');
+  const listTargets = () => getTargets(debugPort).catch(() => null);
+  // 窗口先打开、调试标签随后就绪，等到能读取标签列表才决定是否新建。
+  const targets = await waitForValue(listTargets, Array.isArray, CHECKOUT_WAIT_MILLISECONDS, '比特窗口调试标签尚未就绪');
+  let target = preferredChatGptTarget(targets);
   if (!target) {
     onStep('在当前比特窗口新建 ChatGPT 标签');
     const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`, {signal:taskWaitScope.getStore()?.signal});
@@ -213,12 +221,15 @@ async function connectBitChatGptPage(debugPort, onStep = () => {}) {
       Boolean, CHECKOUT_WAIT_MILLISECONDS, '新建的 ChatGPT 标签尚不可控制');
   }
 
-  // 比特窗口常把工作台放在前台。先激活目标标签，再等待页面可见，随后才能进行页面操作。
-  const page = await connectCdp(target.webSocketDebuggerUrl);
+  return activateChatGptPage(await connectCdp(target.webSocketDebuggerUrl), onStep);
+}
+
+// 后台标签可能暂停加载首页入口。只激活当前窗口内选定的标签，确认可见后再检查登录。
+async function activateChatGptPage(page, onStep = () => {}) {
   try {
     await page.command('Page.bringToFront');
     await waitForValue(() => evaluate(page, 'document.visibilityState === "visible"').catch(() => false),
-      Boolean, CHECKOUT_WAIT_MILLISECONDS, '比特窗口中的 ChatGPT 标签尚未切到前台');
+      Boolean, CHECKOUT_WAIT_MILLISECONDS, '目标标签尚未切到前台');
     onStep('已切到 ChatGPT 标签');
     return page;
   } catch (error) {
@@ -262,7 +273,7 @@ async function clickExactText(client, text, options = {}) {
   const expectedTexts = JSON.stringify(labels);
   const region = options.region || 'any';
   const selector = options.selector || 'button,a,[role="button"],[role="link"],[role="menuitem"],[role="radio"],[role="tab"],label';
-  const readPoint = () => evaluate(client, `(() => {
+  const readPoint = options.readPoint || (() => evaluate(client, `(() => {
       const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
       const labels = ${expectedTexts};
       const visible = (node) => {
@@ -306,7 +317,7 @@ async function clickExactText(client, text, options = {}) {
         point: filtered[0] || null,
         viewport: {width: innerWidth, height: innerHeight},
       };
-    })()`);
+    })()`));
   if (options.scrollIntoView) {
     const deadline = waitDeadline(options.timeoutMilliseconds || 15000);
     while (Date.now() <= deadline) {
@@ -347,8 +358,8 @@ async function clickExactText(client, text, options = {}) {
     options.pollMilliseconds,
   );
   if (firstState.navigationComplete) return;
-  // 设置导航在水合时会插入菜单项；连续两次坐标稳定且仍在视口内才点击，不能复用移动前坐标。
-  if (options.retryNavigation) {
+  // 首页入口及设置菜单可能在加载时换位，连续两次命中同一控件且坐标稳定后才点击。
+  if (options.retryNavigation || options.readPoint) {
     let previous = firstState.point;
     const stabilityMilliseconds = options.stabilityMilliseconds || 600;
     await sleep(stabilityMilliseconds);
@@ -357,12 +368,16 @@ async function clickExactText(client, text, options = {}) {
       if (state?.navigationComplete) return state;
       const inside = current && current.x >= 0 && current.x <= state.viewport.width
         && current.y >= 0 && current.y <= state.viewport.height;
-      const stable = inside && previous && Math.abs(previous.x-current.x)<=2 && Math.abs(previous.y-current.y)<=2;
+      const stable = inside && previous && current.label === previous.label && current.region === previous.region
+        && Math.abs(previous.x-current.x)<=2 && Math.abs(previous.y-current.y)<=2;
       previous = inside ? current : null;
       return stable ? current : null;
     }, Boolean, options.timeoutMilliseconds || 15000, `等待 ${text} 位置稳定`,
       options.pollMilliseconds ?? (stabilityMilliseconds + DOM_POLL_MILLISECONDS));
-    if (!point.navigationComplete) await mouseClick(client, point);
+    if (!point.navigationComplete) {
+      await mouseClick(client, point);
+      options.onClicked?.();
+    }
     return;
   }
   // 其他购买控件保留原有行为，设置导航的补点不能扩大到付款提交。
@@ -545,7 +560,14 @@ async function ensurePersonalPlanType(client, prepare) {
   throw new Error('尚未确认套餐分类 Personal 已选中，停止选择套餐');
 }
 
-async function readHomeUpgradeEntry(client) {
+async function readHomeUpgradeEntry(client, adsMode = true) {
+  if (adsMode) {
+    const state = await readAdsPowerLoginState(client);
+    if (loginStateKind(state) !== 'home' || !state.upgradeEntry) return null;
+    const {text, region, point} = state.upgradeEntry;
+    return {text, region, point:{...point, label:text, region}, viewport:state.profile.viewport};
+  }
+  // 暂停开发的无痕模式保留原有入口范围。
   return evaluate(client, `(() => {
     const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
     const visible = (node) => {
@@ -2362,7 +2384,10 @@ async function fillLoginIfNeeded(page, row, onStatus, rechargeType, debugPort, i
 }
 
 async function openChatGptAndPreparePayment(profile, row, product, selection, onStatus, onPlans, onStep, proofContext = {}) {
-  const page = await connectChatGptPage(profile.debugPort, {rechargeType:proofContext.rechargeType, onStep});
+  const adsMode = proofContext.rechargeType !== 'google-incognito';
+  const page = await connectChatGptPage(profile.debugPort, {
+    rechargeType:proofContext.rechargeType, activate:adsMode, onStep,
+  });
   try {
     await page.command('Page.enable');
     await page.command('Runtime.enable');
@@ -2376,7 +2401,6 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
       && initialPageState?.pathname === '/'
       && !initialPageState?.hash;
 
-    const adsMode = proofContext.rechargeType !== 'google-incognito';
     if (adsMode) {
       onStep('检查当前 ChatGPT 登录状态');
       await readAdsPowerLoginState(page);
@@ -2418,36 +2442,42 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
 
     onStep('识别首页升级入口');
     const dismissHomePopup = createOverlayDismissal(page, onStep);
-    // 优先右上角 Upgrade，没有则 Free offer，再没有则 Claim offer；超时说明入口未出现，当前任务失败。
-    const entry = await waitForValue(
-      async () => {
-        if (adsMode) await dismissHomePopup();
-        await prepare?.();
-        return readHomeUpgradeEntry(page);
-      },
-      Boolean,
-      45000,
-      'ChatGPT 首页已打开，但没有找到右上角 Upgrade、Free offer 或 Claim offer',
-    );
-    onStep(`点击${entry.region === 'top-right' ? '右上角 ' : ''}${entry.text}`);
+    let lastEntry;
+    const readEntry = async () => {
+      if (adsMode) await dismissHomePopup();
+      await prepare?.();
+      const current = await readHomeUpgradeEntry(page, adsMode);
+      if (current && current.region !== lastEntry) {
+        const label = current.region === 'account-row' ? '左下角账号旁的升级按钮'
+          : current.text === 'Upgrade' ? '右上角升级按钮' : '首页优惠入口';
+        onStep(`定位到${label}，等待位置稳定`);
+        lastEntry = current.region;
+      }
+      return current;
+    };
+    const entry = await waitForValue(readEntry, Boolean, 45000, '首页尚未出现可点击的升级或优惠入口');
     await clickAndConfirm(
       page,
       entry.text,
       {
         region: entry.region,
         timeoutMilliseconds: 20000,
-        timeoutMessage: `没有找到可点击的 ${entry.text}`,
+        timeoutMessage: '首页升级入口尚不可点击',
         stabilityMilliseconds: 1000,
-        scrollIntoView: entry.region !== 'top-right',
+        scrollIntoView: !adsMode && entry.region !== 'top-right',
+        // 重新识别整组入口，避免右上角消失后继续等待旧坐标，或误点账号菜单中的同名项。
+        waitForPageLoad: !adsMode,
+        readPoint: adsMode ? readEntry : undefined,
+        onClicked: () => onStep('已点击首页入口，等待套餐页加载'),
         retryNavigation: proofContext.rechargeType === 'bit',
         onStep,
         retryMessage: '套餐页尚未打开，已重新定位并补点升级入口一次',
       },
       async () => { await prepare?.(); return readPricingModalState(page); },
       10000,
-      `${entry.text} 已点击，但未确认套餐页（/plans 或 #pricing）及套餐内容加载完成`,
+      '已点击首页入口，但尚未确认套餐页及套餐内容加载完成',
     );
-    onStep(`${entry.text} 已点击，套餐弹窗已加载`);
+    onStep('已点击首页入口，套餐页已加载');
 
     if (selection.amount) {
       onStep('确认套餐分类 Personal；若为 Business 则切换');

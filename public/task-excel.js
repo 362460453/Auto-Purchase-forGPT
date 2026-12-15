@@ -43,26 +43,8 @@ async function buildWorkbookWithScreenshots(records, states, {ExcelJS, loadScree
   records[0].push(imageHeading);
   const imageColumn = records[0].length;
   records.slice(1).forEach(record => record.push(''));
-  // Excel 单元格最多 32767 字符；绝不静默截断 CPA 或 Key，错误只含行号和列名。
-  for (let row = 1; row < records.length; row++) {
-    for (let column = 0; column < records[row].length; column++) {
-      if (records[row][column].length > 32767) throw exportError(`第 ${row} 条的“${records[0][column]}”超过 Excel 单元格长度限制，未导出，请先单独保存该结果`);
-    }
-  }
   const workbook = new ExcelJS.Workbook();
-  const sheet = workbook.addWorksheet(sheetName, {views:[{state:'frozen', xSplit:1, ySplit:1}]});
-  sheet.columns = widths.map(width => ({width}));
-  sheet.addRows(records);
-  sheet.autoFilter = {from:{row:1,column:1}, to:{row:records.length,column:imageColumn}};
-  sheet.eachRow((row, index) => {
-    row.height = index === 1 ? 30 : 32;
-    row.eachCell({includeEmpty:true}, cell => {
-      cell.numFmt = '@';
-      cell.font = {name:'Calibri', size:11, ...(index === 1 ? {bold:true,color:{argb:'FFFFFFFF'}} : {})};
-      cell.alignment = {vertical:'top', wrapText:true};
-      cell.fill = {type:'pattern',pattern:'solid',fgColor:{argb:index === 1 ? 'FF243B53' : index % 2 ? 'FFF3F6F9' : 'FFFFFFFF'}};
-    });
-  });
+  const sheet = addTextSheet(workbook, records, sheetName, widths);
   let imageCount = 0;
   const missingImages = [];
   // 按原任务行序号绑定图片；单张图片失效不丢弃其他账号结果，也不修改页面里的任务状态。
@@ -105,6 +87,39 @@ export async function buildRenewalResultsExcel(rows, {ExcelJS = globalThis.Excel
     widths:[10,18,36,24,22,16,53,24,24,24,34],
   });
   return encodeWorkbook(result);
+}
+
+export async function buildRenewalHistoryExcel(summary, columns, rows, {ExcelJS = globalThis.ExcelJS} = {}) {
+  if (!ExcelJS?.Workbook) throw exportError('Excel 导出组件未就绪，请检查本地服务');
+  const workbook = new ExcelJS.Workbook();
+  const asText = records => records.map(record => record.map(value => String(value ?? '')));
+  addTextSheet(workbook, asText([['项目', '内容'], ...summary]), '批次信息', [22, 50]);
+  addTextSheet(workbook, asText([columns, ...rows]), '续费明细', [10, 18, 36, 24, 17, 60, 24]);
+  const {blob} = await encodeWorkbook({workbook});
+  return blob;
+}
+
+function addTextSheet(workbook, records, sheetName, widths) {
+  // Excel 单元格最多 32767 字符；错误只含行号和列名，避免静默截断原始记录。
+  for (let row = 1; row < records.length; row++) {
+    for (let column = 0; column < records[row].length; column++) {
+      if (records[row][column].length > 32767) throw exportError(`第 ${row} 条的“${records[0][column]}”超过 Excel 单元格长度限制，未导出，请先单独保存该结果`);
+    }
+  }
+  const sheet = workbook.addWorksheet(sheetName, {views:[{state:'frozen', xSplit:1, ySplit:1}]});
+  sheet.columns = widths.map(width => ({width}));
+  sheet.addRows(records);
+  sheet.autoFilter = {from:{row:1,column:1}, to:{row:records.length,column:records[0].length}};
+  sheet.eachRow((row, index) => {
+    row.height = index === 1 ? 30 : 32;
+    row.eachCell({includeEmpty:true}, cell => {
+      cell.numFmt = '@';
+      cell.font = {name:'Calibri', size:11, ...(index === 1 ? {bold:true,color:{argb:'FFFFFFFF'}} : {})};
+      cell.alignment = {vertical:'top', wrapText:true};
+      cell.fill = {type:'pattern',pattern:'solid',fgColor:{argb:index === 1 ? 'FF243B53' : index % 2 ? 'FFF3F6F9' : 'FFFFFFFF'}};
+    });
+  });
+  return sheet;
 }
 
 async function encodeWorkbook({workbook, imageCount, missingImages}) {
