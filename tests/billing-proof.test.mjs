@@ -72,7 +72,7 @@ test('浏览器 Zoom 使用原生快捷键，Mac/Windows 分别使用 Cmd/Ctrl�
       else assert.equal(method,'Page.bringToFront');
     }};
     await setBillingBrowserZoom(page,async(read,accept)=>{
-      const actual=await read();assert.equal(accept(actual),true);expectedZoom.push(actual);
+      const actual=await read();assert.equal(accept(actual),true);expectedZoom.push(actual);return actual;
     },platform);
     assert.deepEqual(expectedZoom,[1,0.9,0.8,0.75]);
     assert.deepEqual(events.map(e=>e.type),Array(4).fill(['rawKeyDown','keyUp']).flat());
@@ -100,4 +100,48 @@ test('已有 75% 不重复缩放；快捷键无效或缺少浏览器 Zoom 时不
     assert.equal(accept(await read()),false);throw Error('整行超时');
   },'darwin'),/整行超时/);
   assert.equal(keys,2);
+});
+
+test('账单页按实测缩放继续，跳过中间档位或已到 75% 时不多按', async () => {
+  for (const steps of [[1,0.75],[1.25,0.75],[1,0.8,0.75],[0.9,0.75],[0.8,0.75]]) {
+    let index=0;
+    const page={command:async(method,event)=>{
+      if (method==='Page.getLayoutMetrics') return {cssVisualViewport:{zoom:steps[index]}};
+      if (event?.type==='rawKeyDown') {
+        assert.equal(event.key,steps[index]===1.25?'0':'-');
+        assert.ok(++index<steps.length);
+      }
+    }};
+    await setBillingBrowserZoom(page, async (read,accept)=>{
+      const zoom=await read();
+      assert.ok(accept(zoom));
+      return zoom;
+    });
+    assert.equal(steps[index],0.75);
+  }
+});
+
+test('缩放按键被吞只补一次，前台复查发现已到 75% 不再缩小', async t => {
+  let clock = 0;
+  t.mock.method(Date,'now',()=>clock);
+  for(const mode of ['已恢复','补按成功','始终无效']){
+    let zoom=0.8, presses=0, activations=0;
+    const page={command:async(method,event)=>{
+      if (method==='Page.getLayoutMetrics') return {cssVisualViewport:{zoom}};
+      if (method==='Page.bringToFront' && ++activations===2 && mode==='已恢复') zoom=0.75;
+      if (event?.type==='rawKeyDown' && ++presses===2 && mode==='补按成功') zoom=0.75;
+    }};
+    const work=setBillingBrowserZoom(page,async(read,accept)=>{
+      for(let i=0;i<25;i++){
+        const value=await read();
+        if(accept(value)) return value;
+        clock+=1000;
+      }
+      throw Error('测试截止');
+    });
+    if(mode==='始终无效') await assert.rejects(work,/测试截止/);
+    else await work;
+    assert.equal(presses,mode==='已恢复'?1:2);
+    assert.equal(activations,2);
+  }
 });

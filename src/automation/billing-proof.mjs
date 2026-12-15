@@ -55,22 +55,39 @@ export async function setBillingBrowserZoom(page, waitForValue, platform = proce
     await page.command('Input.dispatchKeyEvent', {type:'rawKeyDown', ...event});
     await page.command('Input.dispatchKeyEvent', {type:'keyUp', ...event});
   };
-  const waitZoom = expected => waitForValue(
-    () => readBillingBrowserZoom(page), zoom => Math.abs(zoom - expected) < 0.005,
-    // 原生快捷键可能被浏览器吞掉；共用整行剩余时间，不能把发送快捷键当作缩放成功。
-    600000, `等待浏览器 Zoom 到达 ${Math.round(expected * 100)}%`);
+  const levels = [1, 0.9, 0.8, 0.75];
+  const levelOf = zoom => levels.findIndex(level => Math.abs(zoom - level) < 0.005);
+  const percent = zoom => Number.isFinite(zoom) ? Math.round(zoom * 100) + '%' : '未返回缩放值';
   await page.command('Page.bringToFront');
   const initialZoom = await readBillingBrowserZoom(page);
-  onStep(`浏览器实际 Zoom：${Number.isFinite(initialZoom) ? Math.round(initialZoom * 100) + '%' : '未返回缩放值'}`);
-  if (Math.abs(initialZoom - 0.75) < 0.005) return;
-  // 先回到 100%，再按 Chrome 固定档位降到 90%、80%、75%，避免在未知缩放上盲减。
-  await shortcut('0', 'Digit0', 48, 29);
-  await waitZoom(1);
-  onStep('浏览器 Zoom 已重置到 100%，开始缩小');
-  for (const zoom of [0.9, 0.8, 0.75]) {
-    await shortcut('-', 'Minus', 189, 27);
-    await waitZoom(zoom);
-    onStep(`浏览器 Zoom 已确认 ${Math.round(zoom * 100)}%`);
+  onStep(`浏览器实际缩放为 ${percent(initialZoom)}`);
+  let level = levelOf(initialZoom);
+  // 只从已知档位缩小。目标已到达时直接结束，避免浏览器跳档后还在等上一个比例。
+  while (level < levels.length - 1) {
+    const reset = level < 0;
+    const press = () => reset ? shortcut('0', 'Digit0', 48, 29) : shortcut('-', 'Minus', 189, 27);
+    const target = percent(levels[level + 1]);
+    onStep(reset ? '正在重置账单页缩放' : `正在将账单页缩小到 ${target}`);
+    await press();
+    const before = reset ? initialZoom : levels[level];
+    const unchanged = value => Number.isFinite(value) && Math.abs(value - before) < 0.005;
+    const started = Date.now();
+    let retried = false;
+    // 快捷键被吞时，8 秒后仅在实际比例没变化时补一次，仍共用整行截止时间。
+    const zoom = await waitForValue(async () => {
+      const current = await readBillingBrowserZoom(page);
+      if (retried || !unchanged(current) || Date.now() - started < 8000) return current;
+      await page.command('Page.bringToFront');
+      const checked = await readBillingBrowserZoom(page);
+      if (unchanged(checked)) {
+        retried = true;
+        onStep(`账单页仍为 ${percent(checked)}，重新发送一次缩放快捷键`);
+        await press();
+      }
+      return checked;
+    }, value => levelOf(value) > level, 600000, `等待账单页缩放到 ${target}`);
+    level = levelOf(zoom);
+    onStep(`账单页已确认缩放为 ${percent(zoom)}`);
   }
 }
 
