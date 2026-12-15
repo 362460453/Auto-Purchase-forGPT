@@ -56,14 +56,29 @@ const serial = value => /^\d{1,10}$/.test(String(value)) ? String(value) : undef
 const classify = (rules, message) => rules.find(([pattern]) => pattern.test(message))?.[1];
 const line = value => JSON.stringify(value) + '\n';
 
+// 浏览器按本机时区把起止分钟换成毫秒，结束分钟包含到最后一毫秒。
+export function parseDiagnosticRange(query) {
+  const params = new URLSearchParams(query);
+  const raw = ['from','to'].map(key => params.get(key));
+  if (params.size !== 2 || !raw.every(value => /^\d{1,15}$/.test(value))) return null;
+  const [from,to] = raw.map(Number);
+  if (from > to || to > 253402300799999) return null;
+  return {from,to};
+}
+
 function diagnosticEvent(event, times, filter) {
   const message = typeof event.message === 'string' ? event.message : '';
   const prefix = /^第 (\d+) 条 \/ (?:AdsPower (\d+)|比特浏览器 [^：]+|谷歌无痕模式)：/.exec(message);
   const index = event.index ?? (prefix ? Number(prefix[1])-1 : undefined);
   const batch = typeof event.jobId === 'string' && jobPattern.test(event.jobId) ? event.jobId : undefined;
   if (filter.job && batch !== filter.job) return;
-  if (filter.index !== undefined && index !== filter.index && !['job_started','job_finished','job_failed','job_stop_requested'].includes(event.type)) return;
   const time = Date.parse(event.timestamp);
+  if (filter.range) {
+    const {ids,from,to} = filter.range;
+    // 只保留选中批次的事件。旧版停止排队事件没有批次号，只按事件时间筛选。
+    if (batch ? !ids.has(batch) : !(time >= from && time <= to)) return;
+  }
+  if (filter.index !== undefined && index !== filter.index && !['job_started','job_finished','job_failed','job_stop_requested'].includes(event.type)) return;
   const entry = {时间:Number.isFinite(time) ? new Date(time).toISOString() : undefined, 批次:batch,
     事件:events.get(event.type) || '其他事件', 行号:validIndex(index) ? index+1 : undefined,
     浏览器:event.rechargeType === 'bit' ? '比特' : /谷歌无痕/.test(message) ? '无痕' : '指纹浏览器',
@@ -102,10 +117,18 @@ function diagnosticEvent(event, times, filter) {
 // 逐日逐行读取，绕开页面最近 1000 条限制。损坏的行只计数，不拷贝原文。
 export async function* diagnosticLines(directory, filter = {}) {
   const files = (await readdir(directory)).filter(name => /^events-\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)).sort();
+  const {range} = filter;
+  const iso = ms => new Date(ms).toISOString();
+  const firstDay = range && iso(range.from).slice(0,10);
+  const lastDay = range && iso(range.last).slice(0,10);
   const times = new Map();
   let count = 0, invalid = 0;
-  yield line({格式版本:1,导出时间:new Date().toISOString(),系统:process.platform,运行时:process.version,范围:filter.index !== undefined?'单行':filter.job?'批次':'全部'});
+  yield line({格式版本:1,导出时间:new Date().toISOString(),系统:process.platform,运行时:process.version,范围:range?'按批次开始时间':filter.index !== undefined?'单行':filter.job?'批次':'全部',
+    ...(range && {开始时间:iso(range.from),结束时间:iso(range.to),批次数:range.ids.size,任务行数:range.rows})});
   for (const name of files) {
+    // 日志文件按世界时分日，不能直接用用户选择的本地日期作为文件名。
+    const day = name.slice(7,17);
+    if (range && (day < firstDay || day > lastDay)) continue;
     const stream = createReadStream(join(directory,name), {encoding:'utf8'});
     const lines = createInterface({input:stream,crlfDelay:Infinity});
     try {
@@ -122,11 +145,16 @@ export async function* diagnosticLines(directory, filter = {}) {
   yield line({事件总数:count,跳过损坏行:invalid});
 }
 
-export async function downloadDiagnostics(response, directory, job, index) {
+function localMinute(ms) {
+  const date = new Date(ms);
+  return new Date(ms - date.getTimezoneOffset()*60000).toISOString().slice(0,16).replace(/[-:]/g,'').replace('T','-');
+}
+
+export async function downloadDiagnostics(response, directory, {job,index,range} = {}) {
   const stamp = new Date().toISOString().slice(0,19).replace(/[-:]/g,'');
-  const scope = job ? job.slice(0,8) + (index === undefined ? '' : '-'+(index+1)) : 'all';
+  const scope = range ? localMinute(range.from)+'_'+localMinute(range.to) : job ? job.slice(0,8) + (index === undefined ? '' : '-'+(index+1)) : 'all';
   const filename = '任务诊断-' + scope + '-' + stamp + '.jsonl.gz';
   response.writeHead(200, {'Content-Type':'application/gzip','Cache-Control':'no-store',
     'Content-Disposition':"attachment; filename=\"diagnostics-"+scope+"-"+stamp+".jsonl.gz\"; filename*=UTF-8''"+encodeURIComponent(filename)});
-  await pipeline(diagnosticLines(directory,{job,index}),createGzip(),response);
+  await pipeline(diagnosticLines(directory,{job,index,range}),createGzip(),response);
 }

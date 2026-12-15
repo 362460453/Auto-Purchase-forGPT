@@ -1,4 +1,4 @@
-import {downloadDiagnostics} from './src/diagnostics.mjs';
+import {downloadDiagnostics, parseDiagnosticRange} from './src/diagnostics.mjs';
 import http from 'node:http';
 import {createTaskHistory} from './src/task-history.mjs';
 import {appendFile, mkdir, readFile, readdir} from 'node:fs/promises';
@@ -175,6 +175,20 @@ async function handleRequest(request, response) {
     request.on('close', () => clients.delete(response));
     return;
   }
+  const timedDiagnostics = /^\/api\/diagnostics\/(preview|range)(?:\?(.*))?$/.exec(request.url);
+  if (request.method === 'GET' && timedDiagnostics) {
+    response.setHeader('Cache-Control','no-store');
+    const times = parseDiagnosticRange(timedDiagnostics[2]);
+    if (!times) { send(response,400,{error:'请选择有效的起止时间'}); return; }
+    const range = history.startedBetween(times.from,times.to);
+    if (timedDiagnostics[1] === 'preview') {
+      send(response,200,{batches:range.ids.size,rows:range.rows}); return;
+    }
+    if (!range.ids.size) { send(response,404,{error:'所选时间段没有开始的任务批次'}); return; }
+    await pendingLogs;
+    await downloadDiagnostics(response, logDirectory, {range});
+    return;
+  }
   const diagnostics = /^\/api\/diagnostics(?:\/([a-f0-9-]{36})(?:\/(\d{1,2}))?)?$/.exec(request.url);
   if (request.method === 'GET' && diagnostics) {
     const [,job,rawIndex] = diagnostics;
@@ -187,7 +201,7 @@ async function handleRequest(request, response) {
     }
     // 确保点击导出之前已经推送给前端的事件也包含在文件中。
     await pendingLogs;
-    await downloadDiagnostics(response, logDirectory, job, index);
+    await downloadDiagnostics(response, logDirectory, {job,index});
     return;
   }
   const historyPath = /^\/api\/history(?:\/([a-zA-Z0-9-]+))?$/.exec(request.url);

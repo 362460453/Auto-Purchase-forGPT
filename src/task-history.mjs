@@ -30,6 +30,8 @@ export function createTaskHistory(events = []) {
       batch = {id:event.jobId, started:event.timestamp, title:'任务', rows:new Map(), ended:'', expected:0};
       batches.set(event.jobId, batch);
     }
+    // 按批次开始时间筛选，记录最后一条事件所在时间，跨天和中断的批次也能完整导出。
+    if (event.timestamp > (batch.lastEvent || '')) batch.lastEvent = event.timestamp;
     function rowFor(index) {
       if (!batch.rows.has(index)) batch.rows.set(index, {index, serial:'', status:'排队中', detail:''});
       return batch.rows.get(index);
@@ -85,7 +87,20 @@ export function createTaskHistory(events = []) {
       ...(includeRows ? {rows} : {})};
   }
   events.forEach(capture);
-  return {capture,
+  function startedBetween(from, to) {
+    const ids = new Set();
+    let rows = 0, last = to;
+    // 用完整历史索引，不能套用最近任务列表的 1000 批展示上限。
+    for (const batch of batches.values()) {
+      const started = Date.parse(batch.started);
+      if (!(started >= from && started <= to)) continue;
+      ids.add(batch.id);
+      rows += Math.max(batch.rows.size, batch.expected);
+      last = Math.max(last, Date.parse(batch.lastEvent) || started);
+    }
+    return {from,to,ids,rows,last};
+  }
+  return {capture, startedBetween,
     list:active => [...batches.values()].sort((a,b) => b.started.localeCompare(a.started)).slice(0,1000)
       .map(batch => describe(batch, active.has(batch.id), false)),
     get:(id,active) => batches.has(id) ? describe(batches.get(id), active.has(id), true) : null};
