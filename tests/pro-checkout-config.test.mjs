@@ -90,6 +90,9 @@ async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), igno
     if(expression.includes('Getting your plan ready'))return phase==='checkout';
     return{origin:'https://chatgpt.com',pathname:'/',hash:'',ready:true};
   };
+  context.checkoutDocument=async()=>'fixture';
+  context.verifyPurchaseAccount=async()=>{};
+  context.verifyCardBinding=async()=>{assert.ok(filled);};
   context.fillStripeCard=async()=>{assert.equal(selected,amount);filled=true;};
   const address=async()=>{assert.ok(filled);addressAt=clock;pending=true;
     listeners.get('Network.requestWillBeSent')({type:'Fetch',requestId:'tax',request:{url:'https://chatgpt.com/fixture'}});

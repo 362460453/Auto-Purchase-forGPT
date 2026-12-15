@@ -117,15 +117,24 @@ export async function loadHistoryDetail(id) {
       return [row.index + 1, row.serial || '—', email || legacyEmails[row.index] || '—', cardNumber || '—',
         row.status, row.detail || '—', row.finished ? time(row.finished) : '—'];
     });
+    const diagnostics = '/api/diagnostics/' + encodeURIComponent(batch.id);
+    const batchLink = document.querySelector('#batch-diagnostics');
+    if (batchLink) { batchLink.href = diagnostics; batchLink.hidden = false; }
     body.replaceChildren(...rows.map(cells => {
       const tr = document.createElement('tr');
       tr.append(...cells.map(text => element('td', text)));
+      const download = element('a', '导出本行');
+      download.href = diagnostics + '/' + (cells[0] - 1);
+      download.download = '';
+      const actions = element('td', '');
+      actions.append(download);
+      tr.append(actions);
       return tr;
     }));
     if (exportButton) {
       exportButton.hidden = batch.taskMode !== 'renewal';
       if (!exportButton.hidden) {
-        const columns = [...document.querySelectorAll('.history-detail thead th')].map(cell => cell.textContent);
+        const columns = [...document.querySelectorAll('.history-detail thead th')].slice(0,-1).map(cell => cell.textContent);
         exportButton.onclick = () => exportRenewalHistory(exportButton, batch, columns, rows);
       }
     }

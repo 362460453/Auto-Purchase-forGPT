@@ -997,11 +997,107 @@ function summarizeStripeIframeTargets(targets) {
   return seen;
 }
 
-async function waitForStripeTarget(debugPort, targetPattern, readySelector, label) {
+// 只读取账号设置中“邮箱”这一行，不能用账单邮箱、昵称、历史记录或页面中任意邮箱代替。
+function inspectAccountEmail() {
+  if (location.origin !== 'https://chatgpt.com' || location.pathname !== '/settings/account') return null;
+  const emails = new Set();
+  for (const node of document.querySelectorAll('main span')) {
+    const row = node.parentElement?.parentElement;
+    const label = row?.firstElementChild?.innerText?.split('\n')[0].trim();
+    if (!/^(Email|Email address|电子邮件|邮箱|电子邮箱)$/i.test(label) || !node.offsetWidth || !node.offsetHeight
+        || getComputedStyle(node).visibility === 'hidden') continue;
+    const value = node.innerText.trim().toLowerCase();
+    if (/^[^\s@*•]+@[^\s@*•]+\.[^\s@*•]+$/.test(value)) emails.add(value);
+  }
+  return emails.size === 1 ? [...emails][0] : null;
+}
+
+async function verifyPurchaseAccount(page, debugPort, row, onStep, onStatus) {
+  // 只接受原始数字及常见分隔符。表格把卡号转成科学计数法时不能去掉字母后继续付款。
+  if (!/^\d{12,19}$/.test(String(row.cardNumber).replace(/[\s-]/g, '')) ||
+      !/^(0[1-9]|1[0-2])\/?\d{2}$/.test(String(row.expires_at)) || !/^\d{3,4}$/.test(String(row.cvv))) {
+    throw new Error('本行银行卡资料格式异常，请核对卡号、有效期与安全码，未填写银行卡');
+  }
+  onStep('填卡前核对当前登录邮箱与导入行');
+  const {targetInfo} = await page.command('Target.getTargetInfo');
+  // 在同一浏览器上下文单独核对，避免离开结账页或误读其他标签。只关闭自己创建的标签。
+  const {targetId} = await page.command('Target.createTarget', {url:'https://chatgpt.com/settings/account', background:true});
+  if (!targetId) throw new Error('无法打开账号核对页，未填写银行卡');
+  let account;
+  try {
+    const info = await page.command('Target.getTargetInfo', {targetId});
+    if (info.targetInfo.browserContextId !== targetInfo.browserContextId) throw new Error('账号核对页与结账页不在同一环境');
+    const target = await waitForValue(async () => (await getTargets(debugPort)).find(item => item.id === targetId)?.webSocketDebuggerUrl,
+      Boolean, ROW_TIMEOUT_MILLISECONDS, '账号核对页尚未就绪');
+    account = await connectCdp(target);
+    let notified = false, previous = '';
+    const started = Date.now();
+    await waitForValue(async () => {
+      const state = await readAdsPowerLoginState(account).catch(error => {
+        if (isLoggedOutError(error)) throw error;
+        assertTaskActive();
+        return null;
+      });
+      const actual = state?.ready && !state.manualVerification && !state.emailVerification && await evaluate(account, '(' + inspectAccountEmail.toString() + ')()').catch(() => null);
+      if (actual && actual === previous) {
+        if (actual !== String(row.email).trim().toLowerCase()) throw new Error('登录邮箱与本行导入邮箱不一致，未填写银行卡，请核对浏览器编号');
+        return true;
+      }
+      previous = actual;
+      // 慢加载仅提示人工检查，仍按本行原截止时间等待，人工确认不能跳过匹配。
+      if (!notified && (state?.manualVerification || Date.now() - started >= 8000)) {
+        notified = true;
+        await account.command('Page.bringToFront');
+        onStatus('暂未读到唯一的登录邮箱，请检查账号设置页并完成人工验证，核对通过前不会填卡');
+      }
+      return false;
+    }, Boolean, ROW_TIMEOUT_MILLISECONDS, '未能核对登录邮箱', 500);
+    onStep('登录邮箱已与本行匹配');
+  } finally {
+    account?.close();
+    await page.command('Target.closeTarget', {targetId}).catch(() => {});
+    await page.command('Page.bringToFront').catch(() => {});
+  }
+}
+
+// 跨域表单也必须由本行结账文档持有。窗口内即使另有同款支付页，也不跨标签取第一个表单。
+async function checkoutDocument(page) {
+  const {frameTree:{frame}} = await page.command('Page.getFrameTree');
+  if (!frame.loaderId || !/^https:\/\/chatgpt\.com\/checkout\//.test(frame.url)) throw new Error('未能确认本行结账页，未提交付款');
+  return frame.loaderId;
+}
+
+async function ownedStripeTargets(checkout, targets, pattern) {
+  const matches = targets.filter(item => item.type === 'iframe' && pattern.test(item.url || '') && item.webSocketDebuggerUrl);
+  if (!checkout) return matches;
+  const {page, loaderId} = checkout;
+  if (await checkoutDocument(page) !== loaderId) throw new Error('结账页已更换，未提交付款');
+  const owned = [];
+  for (const target of matches) {
+    if (!target.id || !/^https:\/\/js\.stripe\.com\//i.test(target.url)) continue;
+    const owner = await page.command('DOM.getFrameOwner', {frameId:target.id}).catch(() => null);
+    if (owner?.backendNodeId) owned.push(target);
+  }
+  if (owned.length > 1) throw new Error('当前结账页存在多个同类支付表单，无法唯一匹配，未提交付款');
+  return owned;
+}
+
+async function verifyCardBinding(checkout, debugPort, row) {
+  const [target] = await ownedStripeTargets(checkout, await getTargets(debugPort), STRIPE_PAYMENT_TARGET_PATTERN);
+  if (!target || target.id !== checkout.paymentId) throw new Error('银行卡表单已更换或无法核对，未提交付款');
+  const payment = await connectCdp(target.webSocketDebuggerUrl);
+  try {
+    if (!await stripeCardMatches(payment, row)) throw new Error('银行卡资料与本行不一致或无法核对，未提交付款');
+  } finally {
+    payment.close();
+  }
+}
+
+async function waitForStripeTarget(debugPort, targetPattern, readySelector, label, checkout) {
   try {
     return await waitForValue(async () => {
       const targets = await getTargets(debugPort);
-      const candidates = targets.filter((item) => item.type === 'iframe' && targetPattern.test(item.url || '') && item.webSocketDebuggerUrl);
+      const candidates = await ownedStripeTargets(checkout, targets, targetPattern);
       for (const target of candidates) {
         const frame = await connectCdp(target.webSocketDebuggerUrl, 5000);
         try {
@@ -1016,7 +1112,7 @@ async function waitForStripeTarget(debugPort, targetPattern, readySelector, labe
                 return {ready: rect.width > 0 && rect.height > 0 && !element.disabled};
               })()`);
           const ready = waitForCardForm ? isStripeCardFormReady(state) : Boolean(state?.ready);
-          if (ready) return { frame, targetUrl: target.url };
+          if (ready) return { frame, id:target.id };
           // Stripe 偶尔保留 PayPal 等其它方式；必须先点 Card，并等到卡号/有效期/CVV 都刷新出来，才能开始打字。
           if (waitForCardForm && state?.cardPoint && !state.cardSelected) await mouseClick(frame, state.cardPoint);
         } catch {
@@ -1069,61 +1165,28 @@ function stripeExpiryKeyboardValue(value) {
   return expiresAt.length === 4 && expiresAt.startsWith('0') ? expiresAt.slice(1) : expiresAt;
 }
 
-async function waitForCompletedStripeCard(payment, row) {
-  const expectedLengths = {
-    cardNumber: normalizeDigits(row.cardNumber).length,
-    // 键盘输入 931 后 Stripe 会显示为 09/31，因此最终读取值仍应按 CSV 的 4 位 MMYY 校验。
-    expiresAt: normalizeDigits(row.expires_at).length,
-    cvv: normalizeDigits(row.cvv).length,
-  };
-  const readState = () => evaluate(payment, `(() => {
-    const digitsLength = (selector) => String(document.querySelector(selector)?.value || '').replace(/\\D/g, '').length;
-    const invalid = (selector) => document.querySelector(selector)?.getAttribute('aria-invalid') === 'true';
-    const visibleText = (node) => {
-      const rect = node.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0 ? String(node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim() : '';
-    };
-    const errors = [...document.querySelectorAll('[role="alert"], .p-FieldError, [id$="-error"]')]
-      .map(visibleText)
-      .filter(Boolean)
-      .filter((value, index, values) => values.indexOf(value) === index);
-    return {
-      cardNumberLength: digitsLength('#payment-numberInput'),
-      expiresAtLength: digitsLength('#payment-expiryInput'),
-      cvvLength: digitsLength('#payment-cvcInput'),
-      cardNumberInvalid: invalid('#payment-numberInput'),
-      expiresAtInvalid: invalid('#payment-expiryInput'),
-      cvvInvalid: invalid('#payment-cvcInput'),
-      errors,
-    };
+// 只在本机内存做逐项比对。不要把期望卡资料写入网页脚本，也不要向错误、轮询结果或日志返回原值。
+async function stripeCardMatches(payment, row, exact = true) {
+  const values = await evaluate(payment, `(() => {
+    const fields = ['#payment-numberInput','#payment-expiryInput','#payment-cvcInput'].map(selector => document.querySelector(selector));
+    if (fields.some(node => !node || node.disabled || !node.offsetWidth || !node.offsetHeight ||
+      node.getAttribute('aria-invalid') === 'true' || getComputedStyle(node).visibility === 'hidden')) return null;
+    const errors = [...document.querySelectorAll('[role="alert"], .p-FieldError, [id$="-error"]')];
+    if (errors.some(node => node.offsetWidth && node.offsetHeight && node.innerText.trim())) return null;
+    return fields.map(node => node.value);
   })()`);
-
-  const isComplete = (state) => state
-      && state.cardNumberLength === expectedLengths.cardNumber
-      && state.expiresAtLength === expectedLengths.expiresAt
-      && state.cvvLength === expectedLengths.cvv
-      && !state.cardNumberInvalid
-      && !state.expiresAtInvalid
-      && !state.cvvInvalid
-      && state.errors.length === 0;
-  const waitForFinalState = async (timeoutMilliseconds) => {
-    const deadline = waitDeadline(timeoutMilliseconds);
-    let state;
-    while (Date.now() <= deadline) {
-      state = await readState();
-      if (isComplete(state)) return state;
-      await sleep(DOM_POLL_MILLISECONDS);
-    }
-    return state;
-  };
-
-  // 三项全部输入并失焦后按最终状态等待 Stripe 校验，正式任务共用整行剩余时间。
-  const state = await waitForFinalState(3000);
-  if (!isComplete(state)) {
-    // 状态只保留位数和 Stripe 错误文本，禁止把完整卡资料写入任务日志。
-    throw new Error(`银行卡三项已完成键盘输入，但 Stripe 最终校验未通过；页面状态：${JSON.stringify(state || {})}`);
+  if (!Array.isArray(values) || values.length !== 3) return false;
+  const expected = [row.cardNumber, row.expires_at, row.cvv].map(normalizeDigits);
+  if (!exact) return values.every((value, i) => normalizeDigits(value).length === expected[i].length);
+  const matches = expected.every((digits, i) => digits && /^[\d\s/-]+$/.test(values[i]) && normalizeDigits(values[i]) === digits);
+  if (!matches && values.every((value, i) => normalizeDigits(value).length === expected[i].length)) {
+    throw new Error('银行卡资料与本行不一致，未提交付款');
   }
-  return state;
+  return matches;
+}
+
+async function waitForCompletedStripeCard(payment, row, exact) {
+  return waitForValue(() => stripeCardMatches(payment, row, exact), Boolean, STRIPE_WAIT_MILLISECONDS, '银行卡三项未通过最终校验');
 }
 
 async function readStripeFieldDigits(payment, selector) {
@@ -1235,12 +1298,13 @@ function stateName(state) {
   return names[value.toUpperCase()] || value;
 }
 
-async function fillStripeCard(debugPort, row, onStep = () => {}) {
+async function fillStripeCard(debugPort, row, onStep = () => {}, checkout) {
   const target = await waitForStripeTarget(
     debugPort,
     STRIPE_PAYMENT_TARGET_PATTERN,
     '#payment-numberInput',
     'Stripe Card 输入框',
+    checkout,
   );
   const payment = target.frame;
   try {
@@ -1263,7 +1327,8 @@ async function fillStripeCard(debugPort, row, onStep = () => {}) {
       label: 'CVV',
     });
     onStep('CVV 已完整输入，统一执行 Stripe 最终校验');
-    await waitForCompletedStripeCard(payment, row);
+    await waitForCompletedStripeCard(payment, row, Boolean(checkout));
+    if (checkout) checkout.paymentId = target.id;
   } finally {
     payment.close();
   }
@@ -1472,12 +1537,13 @@ async function waitForStripeAddressDetailFields(address) {
   );
 }
 
-async function fillStripeBillingAddress(debugPort, row, onStep = () => {}) {
+async function fillStripeBillingAddress(debugPort, row, onStep = () => {}, checkout) {
   const target = await waitForStripeTarget(
     debugPort,
     STRIPE_ADDRESS_TARGET_PATTERN,
     '#billingAddress-nameInput, input[name="name"]',
     'Stripe Billing address 输入框',
+    checkout,
   );
   const address = target.frame;
   try {
@@ -1635,6 +1701,7 @@ function describeSubscribeProgress(state, prefix) {
 async function clickSubscribeAndAwaitResult(page, debugPort, onStep = () => {}, proofContext = {}) {
   if (proofContext.rechargeType !== 'google-incognito') {
     if (!proofContext.planAmount || !proofContext.checkoutUpdates) throw new Error('缺少本行最终应付金额的校验条件，未提交付款');
+    let reportedBinding = false;
     const readButton = async () => {
       await readAdsPowerLoginState(page);
       const revision = proofContext.checkoutUpdates.idleRevision();
@@ -1661,6 +1728,12 @@ async function clickSubscribeAndAwaitResult(page, debugPort, onStep = () => {}, 
       submit: async button => {
         // 稳定后重新读取唯一按钮及坐标；按钮重新禁用或离开视口时继续等，绝不强点。
         await sleep(600);
+        // 填写地址和税费重算期间可能重绘表单，最终读价前重验同一标签、同一表单及三项卡资料。
+        if (!reportedBinding) {
+          onStep('提交前复核本行银行卡及结账页');
+          reportedBinding = true;
+        }
+        await proofContext.verifyBinding();
         const current = await readButton();
         const point = current?.point;
         if (!current?.enabled || current.label !== button.label || !point) return false;
@@ -1752,12 +1825,13 @@ function hasBillingAddressInRow(row) {
     .every((field) => String(row[field] || '').trim());
 }
 
-async function verifyExistingStripeBillingAddress(debugPort) {
+async function verifyExistingStripeBillingAddress(debugPort, checkout) {
   const target = await waitForStripeTarget(
     debugPort,
     STRIPE_ADDRESS_TARGET_PATTERN,
     '#billingAddress-nameInput, input[name="name"]',
     'Stripe Billing address 输入框',
+    checkout,
   );
   const address = target.frame;
   try {
@@ -2032,35 +2106,65 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
   }
 }
 
+// 优先直达账单页。仅在导航失败或确实被重定向时回退菜单，慢加载继续使用整行剩余时间。
+async function navigateToBillingProof(page, onStep) {
+  onStep('直接打开账单页准备截图');
+  const url = 'https://chatgpt.com/settings/billing';
+  await page.command('Page.bringToFront');
+  const navigation = await page.command('Page.navigate', {url}).catch(() => null);
+  if (!navigation?.frameId || (navigation.errorText && navigation.errorText !== 'net::ERR_ABORTED')) return false;
+  const started = Date.now();
+  return await waitForValue(async () => {
+    const state = await readAdsPowerLoginState(page).catch(error => {
+      if (isLoggedOutError(error)) throw error;
+      assertTaskActive();
+      return null;
+    });
+    if (!state?.ready) return null;
+    if (state.origin === 'https://chatgpt.com' && state.path === '/settings/billing') return 'direct';
+    // 给首页自动跳转留出水合时间。这里只切换导航方式，不提前结束任务。
+    if (state.origin === 'https://chatgpt.com' && !state.manualVerification && Date.now() - started >= 8000) return 'menu';
+    return null;
+  }, Boolean, ROW_TIMEOUT_MILLISECONDS, '账单页尚未就绪', 500) === 'direct';
+}
+
 async function captureAccountBillingProof(page, { email, debugPort }, onStep = () => {}) {
   let extra = null;
   let homePage;
   try {
-    const attached = await openAccountSettings(page, debugPort, onStep);
-    homePage = attached.page;
-    extra = attached.extra;
-    const dismissBillingPopup = createOverlayDismissal(homePage, onStep, 'billing');
-    onStep('打开账单页，准备截图');
-    await clickAndConfirm(
-      homePage,
-      'Billing',
-      {
-        alternateTexts: ['账单'],
-        retryNavigation: true, onStep, waitForPageLoad: false,
-        region: 'left',
-        recoverNavigation: async () => {
-          await dismissBillingPopup();
-          return (await readBillingPanelState(homePage)).billingOpen;
+    let dismissBillingPopup;
+    if (await navigateToBillingProof(page, onStep)) {
+      homePage = page;
+      dismissBillingPopup = createOverlayDismissal(page, onStep, 'billing');
+      onStep('已直达账单页');
+    } else {
+      onStep('未能直达账单页，改用设置菜单');
+      const attached = await openAccountSettings(page, debugPort, onStep);
+      homePage = attached.page;
+      extra = attached.extra;
+      dismissBillingPopup = createOverlayDismissal(homePage, onStep, 'billing');
+      onStep('打开账单页，准备截图');
+      await clickAndConfirm(
+        homePage,
+        'Billing',
+        {
+          alternateTexts: ['账单'],
+          retryNavigation: true, onStep, waitForPageLoad: false,
+          region: 'left',
+          recoverNavigation: async () => {
+            await dismissBillingPopup();
+            return (await readBillingPanelState(homePage)).billingOpen;
+          },
+          timeoutMilliseconds: 10000,
+          timeoutMessage: '设置弹窗里没有找到可点击的 Billing',
+          stabilityMilliseconds: 600,
         },
-        timeoutMilliseconds: 10000,
-        timeoutMessage: '设置弹窗里没有找到可点击的 Billing',
-        stabilityMilliseconds: 600,
-      },
-      // 进入 Billing 就先缩放，不能以尚在屏幕外的邮箱作为缩放前置条件。
-      async () => (await readBillingPanelState(homePage)).billingOpen,
-      20000,
-      'Billing 已点击，但账单内容没有出现',
-    );
+        // 进入 Billing 就先缩放，不能以尚在屏幕外的邮箱作为缩放前置条件。
+        async () => (await readBillingPanelState(homePage)).billingOpen,
+        20000,
+        'Billing 已点击，但账单内容没有出现',
+      );
+    }
 
     onStep('将账单页缩放到 75%，等待套餐和账单邮箱完整入镜');
     await setBillingBrowserZoom(homePage, waitForValue, process.platform, onStep);
@@ -2558,22 +2662,25 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
       await selectMultiplier(page, selection.multiplier);
     }
 
+    const checkout = adsMode ? {page, loaderId:await checkoutDocument(page)} : null;
+    if (checkout) await verifyPurchaseAccount(page, profile.debugPort, row, onStep, onStatus);
     onStep('确认 Card 并用键盘输入当前行银行卡');
-    await fillStripeCard(profile.debugPort, row, onStep);
+    await fillStripeCard(profile.debugPort, row, onStep, checkout);
     onStep('银行卡号、有效期和 CVV 已全部输入，Stripe 最终校验通过');
 
     const checkoutUpdates = selection.amount ? await watchCheckoutUpdates(page) : null;
     try {
       if (hasBillingAddressInRow(row)) {
         onStep('选择美国并用键盘输入当前行账单地址');
-        await fillStripeBillingAddress(profile.debugPort, row, onStep);
+        await fillStripeBillingAddress(profile.debugPort, row, onStep, checkout);
       } else {
         onStep('检查付款页已有账单地址');
-        await verifyExistingStripeBillingAddress(profile.debugPort);
+        await verifyExistingStripeBillingAddress(profile.debugPort, checkout);
       }
 
       await clickSubscribeAndAwaitResult(page, profile.debugPort, onStep, {
-        ...proofContext, checkoutUpdates, planAmount:selection.amount, requireCheckoutOptions:selectionStage === 'checkout',
+        ...proofContext, checkoutUpdates, verifyBinding:() => verifyCardBinding(checkout, profile.debugPort, row),
+        planAmount:selection.amount, requireCheckoutOptions:selectionStage === 'checkout',
       });
     } finally {
       checkoutUpdates?.close();
@@ -2884,7 +2991,9 @@ export async function runUpgradeJob({
   const browser = fingerprintBrowser(rechargeType);
 
   const boundedConcurrency = Math.max(1, Math.min(10, Number(concurrency) || 1));
-  const results = await runWithConcurrency(rows, boundedConcurrency, async (row, index) => {
+  // 排队前固定本批每行快照，原行号、编号、邮箱、卡资料和地址不可在并发中重新配对。
+  const boundRows = rows.map(row => Object.freeze({...row}));
+  const results = await runWithConcurrency(boundRows, boundedConcurrency, async (row, index) => {
     const serialNumber = String(row[browser.field] || '').trim();
     const uiIndex = Number.isInteger(row.__uiIndex) ? row.__uiIndex : index;
     const prefix = `第 ${uiIndex + 1} 条 / ${incognito ? '谷歌无痕模式' : `${browser.name} ${serialNumber}`}`;
@@ -2996,9 +3105,9 @@ export async function runUpgradeJob({
   }, shouldStop);
 
   // 终止后只取消尚未领取的排队任务；已在跑的条目会正常写进 results。
-  for (let index = 0; index < rows.length; index += 1) {
+  for (let index = 0; index < boundRows.length; index += 1) {
     if (results[index]) continue;
-    const row = rows[index];
+    const row = boundRows[index];
     const serialNumber = String(row[browser.field] || '').trim();
     const uiIndex = Number.isInteger(row.__uiIndex) ? row.__uiIndex : index;
     const prefix = `第 ${uiIndex + 1} 条 / ${incognito ? '谷歌无痕模式' : `${browser.name} ${serialNumber}`}`;

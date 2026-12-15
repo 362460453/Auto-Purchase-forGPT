@@ -1,3 +1,4 @@
+import {downloadDiagnostics} from './src/diagnostics.mjs';
 import http from 'node:http';
 import {createTaskHistory} from './src/task-history.mjs';
 import {appendFile, mkdir, readFile, readdir} from 'node:fs/promises';
@@ -59,9 +60,15 @@ function persistedEvent(payload) {
     if (payload.paymentReviewRequired) event.paymentReviewRequired = true;
   }
   if (payload.type === 'job_started') {
+    event.flowVersion = 1;
     event.historyRows = payload.historyRows;
     event.historyTitle = payload.historyTitle;
   }
+  // 附加项结果只保留状态，不能把截图地址、发票内容、授权或密钥写入日志。
+  for (const field of ['screenshotStatus','invoiceStatus','cpaStatus','twoFactorStatus']) {
+    if (['completed','failed','pending','skipped','already_enabled'].includes(payload[field])) event[field] = payload[field];
+  }
+  if (payload.type === 'row_started') event.subscriptionType = payload.subscriptionType;
   if (payload.type === 'additional_finished') event.additionalStatus = payload.additionalStatus;
   if (Array.isArray(payload.plans)) event.plans = payload.plans.map((plan) => ({title: plan.title}));
   return event;
@@ -98,6 +105,7 @@ const history = createTaskHistory(savedEvents);
 savedEvents.length = 0;
 const busyProfiles = new Set();
 
+let pendingLogs = Promise.resolve();
 const publish = (payload) => {
   const event = privateResults.capture({timestamp:new Date().toISOString(), ...payload});
   history.capture(persistedEvent(event));
@@ -107,7 +115,7 @@ const publish = (payload) => {
     catch { clients.delete(client); }
   }
   // 日志只保存流程状态和失败原因，不落盘 CSV、API-Key、完整卡资料或地址内容。
-  void appendEventLog(event).catch((error) => console.error(`写入任务日志失败：${error.message}`));
+  pendingLogs = pendingLogs.then(() => appendEventLog(event)).catch((error) => console.error(`写入任务日志失败：${error.message}`));
 };
 
 function beginJob(busyKeys, labels = {}) {
@@ -136,6 +144,7 @@ http.createServer(async (request, response) => {
   try {
     await handleRequest(request, response);
   } catch (error) {
+    if (response.headersSent || response.destroyed) { response.destroy(); return; }
     console.error(`请求处理失败：${error.message}`);
     sendText(response, 500, 'Internal Server Error');
   }
@@ -164,6 +173,21 @@ async function handleRequest(request, response) {
     response.writeHead(200, {'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache',Connection:'keep-alive'});
     clients.add(response);
     request.on('close', () => clients.delete(response));
+    return;
+  }
+  const diagnostics = /^\/api\/diagnostics(?:\/([a-f0-9-]{36})(?:\/(\d{1,2}))?)?$/.exec(request.url);
+  if (request.method === 'GET' && diagnostics) {
+    const [,job,rawIndex] = diagnostics;
+    const index = rawIndex === undefined ? undefined : Number(rawIndex);
+    if (job) {
+      const batch = history.get(job, jobs);
+      if (!batch || (index !== undefined && !batch.rows.some(row => row.index === index))) {
+        send(response,404,{error:'找不到该任务记录'}); return;
+      }
+    }
+    // 确保点击导出之前已经推送给前端的事件也包含在文件中。
+    await pendingLogs;
+    await downloadDiagnostics(response, logDirectory, job, index);
     return;
   }
   const historyPath = /^\/api\/history(?:\/([a-zA-Z0-9-]+))?$/.exec(request.url);
