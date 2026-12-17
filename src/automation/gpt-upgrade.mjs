@@ -454,10 +454,10 @@ async function waitForPageText(client, text, timeoutMilliseconds, timeoutMessage
   );
 }
 
-async function readAdsPowerLoginState(page) {
+async function readAdsPowerLoginState(page, checkOnly = false) {
   return assertLoginState(await evaluate(page, `(() => {
     const profile = (${inspectProfileMenu.toString()})();
-    return {...(${inspectLoginPage.toString()})(${JSON.stringify(LOGIN_SELECTORS)}, Boolean(profile.point)), profile};
+    return {...(${inspectLoginPage.toString()})(${JSON.stringify(LOGIN_SELECTORS)}, Boolean(profile.point), ${checkOnly}), profile};
   })()`));
 }
 
@@ -2709,7 +2709,32 @@ async function runPostPurchaseActions(page, profile, row, proofContext, onStep, 
       });
 }
 
-const additionalFields = {screenshot:['screenshotUrl','screenshotError','screenshotStatus'], invoice:['invoiceFileName','invoiceError','invoiceStatus'], cpa:['cpaJson','cpaError','cpaStatus'], '2fa':['twoFactorKey','twoFactorError','twoFactorStatus']};
+// 只导航和读取首页，不点弹窗、登录、升级或付款。加载期间继续轮询，共享整行截止时间。
+async function checkAccountHome(page, step) {
+  step('账号检查，直接打开首页');
+  const navigation = await page.command('Page.navigate', {url:'https://chatgpt.com/'});
+  // 导航中断时可能仍显示上次打开的首页，不能凭旧头像判定本次登录有效。
+  if (navigation.errorText) {
+    return {accountCheckStatus:'failed',accountCheckError:'首页打开失败，请检查网络'};
+  }
+  step('账号检查，等待首页确认登录状态');
+  let stable = 0;
+  await waitForValue(async () => {
+    let state;
+    try {
+      state = await readAdsPowerLoginState(page, true);
+    } catch (error) {
+      // 导航和重定向会短暂替换页面上下文。明确的认证异常交给当前行处理。
+      if (!/execution context was destroyed|cannot find context|inspected target navigated/i.test(error.message)) throw error;
+    }
+    // 异步弹窗可能比头像晚出现，间隔一秒连续三次确认正常才算成功。
+    stable = loginStateKind(state) === 'home' ? stable + 1 : 0;
+    return stable >= 3;
+  }, Boolean, ROW_TIMEOUT_MILLISECONDS, '首页始终未能确认登录状态', 1000);
+  return {accountCheckStatus:'completed',accountCheckError:''};
+}
+
+const additionalFields = {accountCheck:['accountCheckStatus','accountCheckError'],screenshot:['screenshotUrl','screenshotError','screenshotStatus'], invoice:['invoiceFileName','invoiceError','invoiceStatus'], cpa:['cpaJson','cpaError','cpaStatus'], '2fa':['twoFactorKey','twoFactorError','twoFactorStatus']};
 
 function fingerprintBrowser(rechargeType) {
   // 只替换窗口启停和 ID 字段，连接 CDP 后走同一套充值与附加功能。
@@ -2719,9 +2744,10 @@ function fingerprintBrowser(rechargeType) {
 }
 
 export async function runAdditionalJob({jobId, row, option, options, rechargeType = 'ads', apiBase, apiKey, verificationPassword = '', onEvent = () => {}, registerRowControl = () => {}}) {
-  const selectedOptions=resolveAdditionalOptions(options ?? [option], rechargeType);
+  const selectedOptions=resolveAdditionalOptions(options ?? [option], rechargeType, true);
   if(!selectedOptions.length)throw new Error('至少选择一个附加功能');
-  const label=selectedOptions.join(' + ');
+  const checkOnly = selectedOptions.includes('accountCheck');
+  const label = checkOnly ? '账号检查' : selectedOptions.join(' + ');
   option=selectedOptions.length===1?selectedOptions[0]:undefined;
   const browser = fingerprintBrowser(rechargeType);
   const serialNumber = String(row?.[browser.field] || '').trim();
@@ -2737,7 +2763,7 @@ export async function runAdditionalJob({jobId, row, option, options, rechargeTyp
   let loginFailure = '';
   let currentStep = `启动 ${browser.name}`;
   let bitStartFailure = '';
-  let result = initialPostPurchaseResult(selectedOptions);
+  let result = checkOnly ? {accountCheckStatus:'pending',accountCheckError:''} : initialPostPurchaseResult(selectedOptions);
   const fields = selectedOptions.flatMap(item=>additionalFields[item]);
   // 只发布本次选中的附加项，避免空默认值覆盖其他已取得的结果。
   const selected = () => Object.fromEntries(fields.map(key => [key, result[key]]));
@@ -2749,7 +2775,7 @@ export async function runAdditionalJob({jobId, row, option, options, rechargeTyp
     if (error.code === 'ROW_STOPPED') emit({type:'row_stop_requested', message:`${prefix}：正在终止本行`});
     active = false;
   }});
-  emit({type:'additional_started', ...selected(), message:`${prefix}：执行所选附加功能：${label}`});
+  emit({type:'additional_started', ...selected(), message:checkOnly ? `${prefix}：开始账号检查` : `${prefix}：执行所选附加功能：${label}`});
   const work = runWithTaskBudget(async () => {
     assertTaskActive();
     const profile = await browser.start({serialNumber, apiBase, apiKey, signal:controller.signal}).catch(error => {
@@ -2757,10 +2783,11 @@ export async function runAdditionalJob({jobId, row, option, options, rechargeTyp
       throw error;
     });
     if (!active) { await stop(); throw new Error(ROW_TIMEOUT_MESSAGE); }
-    page = await connectChatGptPage(profile.debugPort, {preferHome:true, rechargeType, onStep:step});
+    page = await connectChatGptPage(profile.debugPort, {preferHome:true, activate:checkOnly, rechargeType, onStep:step});
     if (!active) { page.close(); throw new Error(ROW_TIMEOUT_MESSAGE); }
     await page.command('Page.enable');
     await page.command('Runtime.enable');
+    if (checkOnly) return checkAccountHome(page, step);
     await readAdsPowerLoginState(page);
     return runPostPurchaseActions(page, profile, row, {
       jobId, index, rechargeType, verificationPassword, additionalOptions:selectedOptions, isActive:() => active && Date.now() < deadline,
@@ -2774,11 +2801,16 @@ export async function runAdditionalJob({jobId, row, option, options, rechargeTyp
   try {
     result = await Promise.race([work, interruption.wait]);
   } catch (error) {
-    if (isLoggedOutError(error)) loginFailure = error.message;
+    if (isLoggedOutError(error) || (checkOnly && ['session_expired','login_again','check_verification','invalid_credentials','invalid_code'].includes(error.code))) loginFailure = error.message;
     const reason = interruptionError?.message || loginFailure || bitStartFailure || '浏览器未就绪或连接中断，请单独重试';
-    const pending=selectedOptions.filter(item=>result[`${item==='2fa'?'twoFactor':item}Status`]==='pending');
-    result = interruptedPostPurchaseResult(result, reason);
-    for(const item of pending)result[`${item==='2fa'?'twoFactor':item}Error`]=`${currentStep}未完成：${reason}`;
+    if (checkOnly) {
+      result = {accountCheckStatus:interruptionError?.code === 'ROW_STOPPED' ? 'cancelled' : 'failed',
+        accountCheckError:loginFailure || interruptionError?.message || currentStep + '失败，请检查浏览器和网络'};
+    } else {
+      const pending=selectedOptions.filter(item=>result[`${item==='2fa'?'twoFactor':item}Status`]==='pending');
+      result = interruptedPostPurchaseResult(result, reason);
+      for(const item of pending)result[`${item==='2fa'?'twoFactor':item}Error`]=`${currentStep}未完成：${reason}`;
+    }
   } finally {
     interruption.finish();
     active = false;
@@ -2788,14 +2820,15 @@ export async function runAdditionalJob({jobId, row, option, options, rechargeTyp
   }
   const proof = selected();
   const additionalStatus=interruptionError?.code==='ROW_STOPPED'?'cancelled':fields.some(key=>key.endsWith('Error')&&proof[key])?'failed':'completed';
-  const summary = additionalStatus === 'completed' ? '已完成' : loginFailure || '有未完成项，请查看附加结果';
+  const summary = checkOnly ? proof.accountCheckError || '已正常登录'
+    : additionalStatus === 'completed' ? '已完成' : loginFailure || '有未完成项，请查看附加结果';
   onEvent({type:'additional_finished', index, option, additionalOptions:selectedOptions, paymentConfirmed:false, purchase:false, additionalStatus, ...proof,
     message:`${prefix}：${label} ${summary}`});
   return [{index, paymentConfirmed:false, additionalStatus, ...proof}];
 }
 
 export async function runAdditionalBatch({rows, additionalOptions, concurrency=1, shouldStop=()=>false, rechargeType='ads', ...common}) {
-  const options=resolveAdditionalOptions(additionalOptions, rechargeType);
+  const options=resolveAdditionalOptions(additionalOptions, rechargeType, true);
   const {field, name} = fingerprintBrowser(rechargeType);
   if(!options.length)throw new Error('至少选择一个附加功能');
   const bounded=Math.max(1,Math.min(10,Math.floor(Number(concurrency)||1)));
@@ -2805,7 +2838,8 @@ export async function runAdditionalBatch({rows, additionalOptions, concurrency=1
       ...(options.includes('2fa')&&row.mailAccess?{mailAccess:row.mailAccess}:{})};
     try{return (await runAdditionalJob({...common,rechargeType,row:clean,options}))[0];}
     catch{
-      const proof=interruptedPostPurchaseResult(initialPostPurchaseResult(options),'附加任务校验或启动失败');
+      const proof=options.includes('accountCheck') ? {accountCheckStatus:'failed',accountCheckError:'账号检查校验或启动失败'}
+        : interruptedPostPurchaseResult(initialPostPurchaseResult(options),'附加任务校验或启动失败');
       const selected=Object.fromEntries(options.flatMap(item=>additionalFields[item]).map(key=>[key,proof[key]]));
       common.onEvent?.({type:'additional_finished',index:clean.__uiIndex,additionalOptions:options,purchase:false,paymentConfirmed:false,additionalStatus:'failed',...selected,message:`第 ${clean.__uiIndex+1} 条 / ${name} ${clean[field]}：附加任务校验或启动失败`});
       return{index:clean.__uiIndex,additionalStatus:'failed',...selected};

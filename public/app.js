@@ -134,8 +134,9 @@ function canRetryRow(index) {
   return !state.paymentConfirmed&&(state.status!=='已完成'||state.executionMode==='additional');
 }
 function retryIndexes() {
+  const checking = selectedAdditionalOptions().includes('accountCheck');
   const indexes=purchaseSelected()?[...new Set([...failedIndexes,...rowStates.flatMap((state,index)=>state?.paymentReviewRequired?[index]:[])])]
-    :rowStates.flatMap((state,index)=>state?.additionalStatus==='failed'?[index]:[]);
+    :rowStates.flatMap((state,index)=>state?.additionalStatus==='failed' && Boolean(state.additionalOptions?.includes('accountCheck'))===checking?[index]:[]);
   return indexes.filter(index=>canRetryRow(index));
 }
 
@@ -192,11 +193,13 @@ function canRunAdditional(index) {
 }
 function renderRows() {
   const fingerprint = rechargeType !== 'google-incognito';
+  $('#start').textContent = selectedAdditionalOptions().includes('accountCheck') ? '开始账号检查' : '启动所选任务 ↗';
   $('#password-heading').hidden = fingerprint;
   $('#profile-heading').textContent = rechargeType === 'bit' ? '比特窗口 ID / 序号' : 'AdsPower 编号';
   $('#task-body').innerHTML = rows.map((row, index) => {
     const state = rowStates[index] || {};
-    const reason = state.reason || [state.screenshotError, state.invoiceError, state.cpaError, state.twoFactorError].filter(Boolean).join('；');
+    const checked = state.executionMode === 'additional' && state.additionalOptions?.includes('accountCheck');
+    const reason = checked ? state.reason || '' : state.reason || [state.screenshotError, state.invoiceError, state.cpaError, state.twoFactorError].filter(Boolean).join('；');
     const reasonAttr = reason ? ` class="reason-cell" data-reason="${escapeHtml(reason)}" title="单击放大"` : '';
     const retryDisabled = canRetryRow(index) ? '' : ' disabled';
     const continueDisabled = canContinueFromRow(index) ? '' : ' disabled';
@@ -209,13 +212,16 @@ function renderRows() {
     const additionalButtons = fingerprint ? Object.entries(additionalLabels).map(([option, label]) =>
       `<button type="button" class="row-additional" data-additional="${option}" data-row-index="${index}" title="单独执行${label}，保留付款结果"${canRunAdditional(index) ? '' : ' disabled'}>${state.additionalRunning === option ? `${label}中…` : label}</button>`).join('') : '';
     const passwordCell = rechargeType === 'google-incognito' ? `<td>${escapeHtml(row.password)}</td>` : '';
-    const status = state.rowStopRequested && !state.paymentConfirmed ? '终止中…' : state.status || '待执行';
+    const status = state.rowStopRequested && !state.paymentConfirmed ? '终止中…'
+      : checked && state.additionalStatus === 'completed' ? '已完成 · 已登录'
+      : checked && state.paymentConfirmed ? '已付款 · ' + (state.additionalStatus === 'failed' ? '检查失败' : state.additionalStatus === 'cancelled' ? '检查取消' : state.additionalStatus === 'pending' ? '待检查' : '检查中')
+      : state.status || '待执行';
     const profileText = row[profileField()] || (rechargeType === 'bit' ? '按邮箱匹配' : '');
     return `<tr><td>${escapeHtml(profileText)}</td><td>${escapeHtml(row.email)}</td>${passwordCell}<td>${escapeHtml(row.cardNumber)}</td><td>${escapeHtml(row.expires_at)}</td><td>${escapeHtml(row.cvv)}</td><td title="${escapeHtml(billingAddressText(row))}">${escapeHtml(billingAddressText(row))}</td><td>${escapeHtml(status)}</td><td>${escapeHtml(twoFactorStatusText(state))}</td><td>${escapeHtml(cpaStatusText(state))}</td><td>${escapeHtml(invoiceStatusText(state))}${state.invoiceFileName ? `<button type="button" class="secondary" data-save-invoice="${index}">保存发票</button>` : ''}</td><td${reasonAttr}>${escapeHtml(reason)}</td><td class="row-actions"><button type="button" class="row-retry" title="按当前执行选项重试本行" data-retry-index="${index}"${retryDisabled}>重试</button><button type="button" class="row-continue" data-continue-index="${index}" title="从本行往下执行所选任务"${continueDisabled}>从本行继续</button>${stopButton}${additionalButtons}</td><td><button type="button" class="row-copy" data-copy-screenshot="${escapeHtml(state.screenshotUrl || '')}"${copyDisabled}>复制</button></td><td>${screenshot}</td></tr>`;
   }).join('');
   $('#export-results').disabled = rows.length === 0 || exportRunning;
   $('#export-results').textContent = exportRunning ? '正在导出…' : '导出 Excel';
-  for (const control of document.querySelectorAll('#purchase-option, #csv-file, #recharge-type, #billing-state, #concurrency, input[name=planAmount], input[name=multiplier], input[name=additionalOptions]')) control.disabled = jobRunning || (control.id==='purchase-option'&&!fingerprint) || (['planAmount','multiplier'].includes(control.name)&&!purchaseSelected()) || (control.name === 'additionalOptions' && ['invoice', 'cpa', '2fa'].includes(control.value) && !fingerprint);
+  for (const control of document.querySelectorAll('#purchase-option, #csv-file, #recharge-type, #billing-state, #concurrency, input[name=planAmount], input[name=multiplier], input[name=additionalOptions]')) control.disabled = jobRunning || (control.id==='purchase-option'&&!fingerprint) || (['planAmount','multiplier'].includes(control.name)&&!purchaseSelected()) || (control.name === 'additionalOptions' && ['accountCheck', 'invoice', 'cpa', '2fa'].includes(control.value) && !fingerprint);
   $('#task-count').textContent = `${rows.length} 条`;
   $('#task-table-wrap').classList.toggle('scrollable', rows.length > 10);
   $('#task-list').hidden = rows.length===0; $('#start').disabled = jobRunning || !hasExecutionSelection() || rows.length === 0 || !rows.some((_, index) => canRetryRow(index)); $('#retry-failed').disabled = jobRunning || retryIndexes().length === 0; $('#stop-all').disabled = !jobRunning || stopRequested;
@@ -250,7 +256,7 @@ $('#recharge-type').addEventListener('change', (event) => {
   const incognito = rechargeType === 'google-incognito';
   if (incognito) $('#purchase-option').checked = true;
   for (const option of document.querySelectorAll('input[name=additionalOptions]')) {
-    option.disabled = ['invoice', 'cpa', '2fa'].includes(option.value) && incognito;
+    option.disabled = ['accountCheck', 'invoice', 'cpa', '2fa'].includes(option.value) && incognito;
     if (option.disabled) option.checked = false;
   }
   $('#ads-plan-options').hidden = incognito;
@@ -376,7 +382,8 @@ events.onmessage = (event) => {
           if(!['completed','already_enabled'].includes(state[`${prefix}Status`])){state[`${prefix}Status`]='failed';state[`${prefix}Error`]='附加任务中断，请单独重试';}
         }
         state.additionalStatus='failed';
-        if(!state.paymentConfirmed&&!state.paymentReviewRequired)state.status='附加异常';
+        if (state.additionalRunning === 'accountCheck') state.reason='账号检查中断，未确认登录状态';
+        if(!state.paymentConfirmed&&!state.paymentReviewRequired)state.status=state.additionalRunning === 'accountCheck' ? '失败' : '附加异常';
         state.additionalRunning = '';
       }
     }
@@ -403,11 +410,13 @@ events.onmessage = (event) => {
       const options=payload.additionalOptions || (payload.option?[payload.option]:previous.additionalOptions||[]);
       const paid=Boolean(previous.paymentConfirmed);
       const finished=payload.type==='additional_finished';
+      const checking=options.includes('accountCheck');
       const failed=payload.additionalStatus==='failed'||options.some(option=>(payload[`${option==='2fa'?'twoFactor':option}Status`]||previous[`${option==='2fa'?'twoFactor':option}Status`])==='failed');
       rowStates[payload.index]={...mergeAdditionalResult(previous,payload,options,payload.jobId),jobId:payload.jobId,
-        paymentConfirmed:paid,executionMode:'additional',additionalOptions:options,reason:'',
+        paymentConfirmed:paid,executionMode:'additional',additionalOptions:options,
+        reason:checking && finished && failed ? payload.accountCheckError || '账号检查失败' : '',
         additionalStatus:finished?(payload.additionalStatus||(failed?'failed':'completed')):'running',
-        status:paid?'已完成':previous.paymentReviewRequired?'待核实':!finished?'执行中':payload.additionalStatus==='cancelled'?'已取消':failed?'附加异常':'已完成',
+        status:paid?'已完成':previous.paymentReviewRequired?'待核实':!finished?'执行中':payload.additionalStatus==='cancelled'?'已取消':failed?(checking?'失败':'附加异常'):'已完成',
         subscriptionType:paid||previous.paymentReviewRequired?previous.subscriptionType:'',
         additionalRunning:finished?'':options.join(','),completedAt:paid?previous.completedAt:finished?payload.timestamp:''};
     }
@@ -427,6 +436,10 @@ events.onmessage = (event) => {
     if (payload.type === 'row_succeeded') {
       rowStates[payload.index]={...mergeAdditionalResult(previous,payload,previous.additionalOptions||[],payload.jobId),paymentConfirmed:true,paymentReviewRequired:false,status:'已完成',reason:'',completedAt:previous.completedAt||payload.timestamp};
       failedIndexes = failedIndexes.filter((index) => index !== payload.index);
+    }
+    // 取消排队中的检查也要结束该行的检查状态，不覆盖原付款时间。
+    if (payload.type === 'row_cancelled' && payload.purchase === false && previous.additionalOptions?.includes('accountCheck')) {
+      previous.additionalStatus = 'cancelled';
     }
     if (payload.type === 'row_cancelled' && !previous.paymentConfirmed) {
       const review=payload.purchase===false?previous.paymentReviewRequired:Boolean(payload.paymentReviewRequired);
@@ -651,6 +664,10 @@ async function startJob(taskRows) {
   if(jobRunning||rows!==rowsSnapshot)return;
   const purchase=purchaseSelected(),additionalOptions=selectedAdditionalOptions();
   if(!purchase&&!additionalOptions.length)return;
+  if (additionalOptions.includes('accountCheck') && (purchase || additionalOptions.length !== 1)) {
+    $('#activity').textContent = '请单独勾选账号检查';
+    return;
+  }
   activeResultAccess = null;
   const subscriptionType=purchase?selectedSubscriptionType():'';
   taskRows=taskRows.map((row,index)=>({...row,__uiIndex:row.__uiIndex??index})).filter(row=>canRetryRow(row.__uiIndex));
@@ -659,6 +676,7 @@ async function startJob(taskRows) {
     const previous = rowStates[row.__uiIndex] || {};
     rowStates[row.__uiIndex] = {...previous, status:previous.paymentConfirmed?'已完成':'待执行',
       completedAt:previous.paymentConfirmed?previous.completedAt:'', executionMode:purchase?'purchase':'additional',
+      ...(additionalOptions.includes('accountCheck') ? {additionalStatus:'pending', reason:''} : {}),
       additionalOptions, subscriptionType:purchase?subscriptionType:(previous.paymentConfirmed||previous.paymentReviewRequired?previous.subscriptionType:'')};
   }
   // 只执行附加功能时不传卡资料或 Billing 地址，后台也再次剔除；不把所选充值金额当成已订阅套餐。
@@ -693,7 +711,17 @@ async function startJob(taskRows) {
   }
 }
 
-document.addEventListener('change',event=>{if(event.target?.id==='purchase-option'||event.target?.name==='additionalOptions')renderRows();});
+document.addEventListener('change', ({target}) => {
+  if (target?.id !== 'purchase-option' && target?.name !== 'additionalOptions') return;
+  // 切到只读检查时清除充值及其他勾选。离开检查模式也不自动恢复充值。
+  if (target.checked && target.id === 'account-check-option') {
+    $('#purchase-option').checked = false;
+    for (const option of document.querySelectorAll('input[name=additionalOptions]')) option.checked = option === target;
+  } else if (target.checked) {
+    $('#account-check-option').checked = false;
+  }
+  renderRows();
+});
 
 $('#start').addEventListener('click', () => startJob(rows));
 $('#retry-failed').addEventListener('click', () => { const retryRows = retryIndexes().map((index) => ({...rows[index], __uiIndex:index})); if (retryRows.length) startJob(retryRows); });

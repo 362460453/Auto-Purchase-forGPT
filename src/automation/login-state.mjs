@@ -44,7 +44,7 @@ export function inspectProfileMenu() {
 }
 
 // 只读取可见 UI；不返回邮箱、输入值或带认证参数的 URL，避免超时诊断泄露凭据。
-export function inspectLoginPage(selectors, hasProfileMenu = false) {
+export function inspectLoginPage(selectors, hasProfileMenu = false, checkOnly = false) {
   const visible = (node) => {
     if (!node) return false;
     const rect = node.getBoundingClientRect();
@@ -117,6 +117,19 @@ export function inspectLoginPage(selectors, hasProfileMenu = false) {
   const unauthenticated = ready && !manualVerification && !emailVerification && (loginRoute
     || (onChatGpt && !profileMenu && (loginButton || signupButton)));
   if (unauthenticated && !error) error = 'not_signed_in';
+  // 仅独立检查读取可见认证提示。弹窗后面可能残留头像，也不能把历史对话当作失效提示。
+  if (checkOnly && ready && (onChatGpt || onAuth)) {
+    const messages = [...document.querySelectorAll('dialog[open],[role="dialog"],[aria-modal="true"],[role="alertdialog"],[role="alert"],h1,h2')]
+      .filter(node => visible(node) && !node.closest('aside,nav,[data-message-author-role]'))
+      .map(node => normalize(node.innerText));
+    const actions = buttons.filter(node => !node.closest('aside [role="listitem"],[data-message-author-role]')).map(label);
+    const expired = /(?:session|login|authentication)(?: token)? (?:has |is )?(?:expired|invalid|timed out|ended|no longer valid)|(?:会话|登录状态|登录凭证|登入狀態|工作階段)(?:已|已经|已經)?(?:失效|过期|超时|過期|逾時|无效|结束)/i;
+    const again = /(?:log|sign) (?:back in|in again|in to continue)|re-?(?:login|authenticate)|(?:logged|signed) out|重新(?:登录|登入|登錄)|再次登录|已退出登录|请先登录/i;
+    if (messages.some(text => expired.test(text))) error = 'session_expired';
+    else if (messages.some(text => again.test(text)) || actions.some(text => /^(?:log|sign) (?:back in|in again)$|^re-?login$|^(?:重新登录|再次登录|重新登入|重新登錄)$/i.test(text))) error = 'login_again';
+    else if (manualVerification || emailVerification) error = 'check_verification';
+    else if (!error && (onAuth || loginRoute || loginButton || signupButton || hasPasswordInput || hasEmailInput)) error = 'not_signed_in';
+  }
   return {
     origin: location.origin,
     path: location.pathname,
@@ -128,6 +141,7 @@ export function inspectLoginPage(selectors, hasProfileMenu = false) {
     hasPasswordInput,
     upgradeEntry,
     home: onChatGpt && location.pathname === '/'
+      && (!checkOnly || (!location.hash && document.visibilityState === 'visible' && (profileMenu || upgradeEntry?.region === 'account-row')))
       && (profileMenu || (!loginButton && !signupButton && Boolean(upgradeEntry))),
   };
 }
@@ -145,6 +159,9 @@ export function loginStateKind(state) {
 
 export function assertLoginState(state) {
   const messages = {
+    session_expired: '登录会话已失效，请重新登录',
+    login_again: '首页提示需要重新登录',
+    check_verification: '账号需要人工验证，未确认正常登录',
     not_signed_in: 'ChatGPT 未登录：当前环境显示登录或注册页面，请先手动登录后重试',
     account_not_found: 'ChatGPT 未登录：未找到账号，请先确认已注册',
     account_deactivated: 'OpenAI 返回 account_deactivated：账号已删除或停用，无法继续登录或订阅',

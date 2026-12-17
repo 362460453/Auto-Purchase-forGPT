@@ -141,6 +141,15 @@ test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加
  c.markPaid('bit-completed','bit');
  assert.equal((await request({...bitSettings,rows:[{...bitRow,bitBrowserId:'bit-completed'}]})).code,202);
  assert.equal((await request({rows:[{...row,adsPowerSerialNumber:'bit-completed'}]})).code,202);
+ const check={rows:[mailRow],additionalOptions:['accountCheck']};
+ const before=calls.length;
+ assert.equal((await request(check)).code,400);
+ assert.equal((await request({...check,purchase:true})).code,400);
+ assert.equal((await request({...check,purchase:false,additionalOptions:['accountCheck','invoice']})).code,400);
+ assert.equal(calls.length,before);
+ assert.equal((await request({...check,purchase:false})).code,202);
+ assert.equal(calls.at(-1).kind,'additional');
+ assert.deepEqual(Object.keys(calls.at(-1).input.rows[0]),['adsPowerSerialNumber','email','__uiIndex']);
 });
 
 test('并发 2FA 将 mailAccess 固定在本行，不跨行复用，也不进入事件',async()=>{

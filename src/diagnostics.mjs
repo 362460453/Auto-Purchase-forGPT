@@ -15,6 +15,7 @@ const events = new Map(Object.entries({
   additional_finished:'独立附加结束',
 }));
 const steps = [
+  [/账号检查，直接打开首页/, '账号检查打开首页'], [/账号检查，等待首页/, '账号检查等待登录状态'],
   [/填卡前核对/, '核对登录邮箱'], [/登录邮箱已与本行匹配/, '账号匹配通过'], [/提交前复核/, '复核银行卡'],
   [/已直达账单页/, '直达成功'], [/未能直达/, '切换菜单导航'], [/直接打开账单页/, '直达账单'],
   [/邮箱尚未加载/, '等待账单邮箱'], [/邮箱被遮挡/, '邮箱未完整入镜'], [/套餐信息被遮挡/, '套餐未完整入镜'],
@@ -40,6 +41,7 @@ const steps = [
   [/账单地址/, '核对账单地址'], [/截图/, '截图'],
 ];
 const reasons = [
+  [/登录会话已失效/, '会话失效'], [/需要重新登录/, '需要重新登录'], [/需要人工验证/, '需要人工验证'],
   [/邮箱与本行导入邮箱不一致/, '账号不符'], [/未能核对登录邮箱|暂未读到唯一/, '账号未核实'],
   [/银行卡资料格式异常/, '卡资料格式异常'], [/银行卡资料与本行不一致/, '卡资料未通过复核'], [/多个同类支付表单|表单已更换|结账页已更换/, '支付表单归属异常'],
   [/拒付|declin|余额不足/i, '拒付'], [/Due today.*不符|金额不一致/i, '金额不符'],
@@ -85,7 +87,7 @@ function diagnosticEvent(event, times, filter) {
     编号:serial(event.serialNumber ?? prefix?.[2]), 待核实:event.paymentReviewRequired === true || undefined};
   if (event.type === 'job_started') {
     const title = typeof event.historyTitle === 'string' ? event.historyTitle : '';
-    entry.任务 = event.taskMode === 'renewal' ? '续费' : /充值/.test(title+message) ? '充值' : /附加|截图|发票|CPA|2FA/.test(title+message) ? '独立附加' : '未知';
+    entry.任务 = title === '账号检查' ? '账号检查' : event.taskMode === 'renewal' ? '续费' : /充值/.test(title+message) ? '充值' : /附加|截图|发票|CPA|2FA/.test(title+message) ? '独立附加' : '未知';
     entry.并发 = Number(message.match(/并发\s*(10|[1-9])\b/)?.[1]) || undefined;
     entry.选项 = ['截图','发票','CPA','2FA'].filter(name => title.includes(name)).map(name => ({CPA:'授权导出','2FA':'两步验证'}[name] || name));
     entry.流程版本 = event.flowVersion === 1 ? 1 : undefined;

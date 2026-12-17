@@ -33,11 +33,12 @@
       <div id="file-name" class="file-name" role="status">尚未选择文件</div>
       <fieldset id="additional-options" class="additional-options"><legend>执行选项（可多选）</legend>
         <label><input id="purchase-option" type="checkbox"> 充值</label>
+        <label><input id="account-check-option" type="checkbox" name="additionalOptions" value="accountCheck"> 账号检查</label>
         <label><input type="checkbox" name="additionalOptions" value="screenshot"> 截图</label>
         <label><input type="checkbox" name="additionalOptions" value="invoice"> 下载发票</label>
         <label><input type="checkbox" name="additionalOptions" value="cpa"> 导出 CPA</label>
         <label><input type="checkbox" name="additionalOptions" value="2fa"> 启用并导出 2FA</label>
-        <p>勾选充值可搭配任意附加功能；取消充值则仅执行所选附加功能。</p>
+        <p>账号检查单独执行，只核对首页登录状态，不充值。其余选项可组合执行。</p>
       </fieldset>
       <div id="discovered-plans" class="discovered-plans" hidden></div>
       <div id="validation" class="validation" hidden></div>

@@ -288,7 +288,7 @@ async function handleRequest(request, response) {
           throw new Error('任务行号无效或重复');
         }
         if(purchase)resolveProSelection(input);
-        input.additionalOptions = resolveAdditionalOptions(input.additionalOptions, rechargeType);
+        input.additionalOptions = resolveAdditionalOptions(input.additionalOptions, rechargeType, !purchase);
         if(rechargeType!=='google-incognito'&&!input.additionalOptions.includes('2fa')){
           input.rows=input.rows.map(({mailAccess:_ignored,...row})=>row);
         }
@@ -319,11 +319,11 @@ async function handleRequest(request, response) {
       const common = {...batch, rechargeType, apiBase, apiKey,
         // 验证密码仅留在本批运行上下文，不加入任务结果、广播或磁盘日志。
         verificationPassword: (additional ? input.option === '2fa' : input.additionalOptions.includes('2fa')) ? input.verificationPassword || '' : ''};
-      const optionNames = {screenshot:'截图',invoice:'发票',cpa:'CPA','2fa':'2FA'};
+      const optionNames = {accountCheck:'账号检查',screenshot:'截图',invoice:'发票',cpa:'CPA','2fa':'2FA'};
       const historyTitle = [...(purchase ? ['充值'] : []), ...(additional ? [input.option] : input.additionalOptions).map(key => optionNames[key])].join('、');
       // 批次清单只记录原行号和 Profile，便于还原尚未开始的账号。
       const historyRows = taskRows.map((row,index) => ({index:row.__uiIndex ?? index,serial:references[index] || serials[index] || ''}));
-      publish({type:'job_started',jobId,...browserEvent,purchase,historyTitle,historyRows,message:additional ? '独立附加任务已启动' : `${purchase?'充值任务':'附加任务'}已启动：${taskRows.length} 条，并发 ${input.concurrency || 1}`});
+      publish({type:'job_started',jobId,...browserEvent,purchase,historyTitle,historyRows,message:additional ? '独立附加任务已启动' : `${purchase?'充值任务':historyTitle==='账号检查'?'账号检查':'附加任务'}已启动：${taskRows.length} 条，并发 ${input.concurrency || 1}`});
       // 独立入口只传账号与 Profile，根本不进入购买服务，也不传银行卡或账单地址。
       const work = additional
         ? runAdditionalJob({...common, option:input.option, row:{[profileField]:input.row[profileField],
