@@ -335,7 +335,8 @@ export async function openAccount(config, browser, report, signal) {
     let port = await activePort(options);
     if (!port) {
       failure = '无法打开对应编号，请核对浏览器编号和窗口状态';
-      const started = await startAdsPowerProfile(options);
+      // 账号任务保留环境自带的检测页，地址和端口由客户端按当前环境生成。
+      const started = await startAdsPowerProfile({...options, openDetectionTab:true});
       port = await activePort(options);
       if (!port || port !== started.debugPort) return '启动窗口与编号不一致，已停止';
     }

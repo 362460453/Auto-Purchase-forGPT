@@ -1,12 +1,12 @@
 // 账单截图只返回加载状态和几何信息，不将邮箱或账单正文写入日志。
-export function inspectBillingProof() {
+export function inspectBillingProof(purchasedAmount) {
   if (location.origin !== 'https://chatgpt.com') return {ready:false, screenshotReady:false};
   const text = node => String(node.value || node.textContent || '').trim();
   const rendered = node => {
     const rect = node.getBoundingClientRect(), style = getComputedStyle(node);
     return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
   };
-  const inView = (node, planText = false) => {
+  const inView = (node, planText = false, hitArea = node) => {
     if (!node || !rendered(node)) return false;
     let rect = node.getBoundingClientRect();
     // 套餐标题所在的整行可能很宽，只检查实际文字的位置，避免把空白区域当成套餐。
@@ -25,7 +25,7 @@ export function inspectBillingProof() {
     }
     const visibleAt = fraction => {
       const hit = document.elementFromPoint(rect.left + rect.width * fraction, rect.top + rect.height / 2);
-      return Boolean(hit && node.contains(hit));
+      return Boolean(hit && hitArea.contains(hit));
     };
     // 单点被图标等挡住不否决整行。大面积遮挡仍等待，邮箱沿用原来的严格判断。
     return planText ? [0.1,0.3,0.5,0.7,0.9].filter(visibleAt).length >= 4 : visibleAt(0.5);
@@ -34,10 +34,9 @@ export function inspectBillingProof() {
   const billingOpen = location.pathname === '/settings/billing' || labels.some(node => /^Billing$/.test(text(node)) && /^H[1-3]$/.test(node.tagName || ''));
   const emailLabel = labels.find(node => text(node) === 'Billing email');
   // 同一账号可能有多条历史套餐。交易行不代表当前订阅，遍历其余候选，优先选可见的标题。
-  const plans = labels.filter(node => /^ChatGPT (Pro|Plus|Team|Business|Go)(?: \d+)?$/.test(text(node))
-    && !node.closest('table,[role="table"],[role="row"],aside,nav,[data-message-author-role]'));
-  const visiblePlan = plans.find(node => inView(node, true));
-  const plan = visiblePlan || plans[0];
+  const outsideHistory = node => !node.closest('table,[role="table"],[role="row"],aside,nav,[data-message-author-role]');
+  const plans = labels.filter(node => /^ChatGPT (Pro|Plus|Team|Business|Go)(?: \d+)?$/.test(text(node)) && outsideHistory(node));
+  let visiblePlan = plans.find(node => inView(node, true));
   let email;
   // 只在 Billing email 附近找完整邮箱，标题先出现、值仍为空或加载中时继续等待。
   for (let root = emailLabel?.parentElement, depth = 0; root && root !== document.body && depth < 4; root = root.parentElement, depth++) {
@@ -48,7 +47,32 @@ export function inspectBillingProof() {
     email = matches.find(node => !matches.some(other => other !== node && node.contains(other)));
     if (email) break;
   }
-  // 付款后交易列表可能仍在同步，截图不等交易记录。下载发票仍单独核对最新交易。
+  // 仅充值后检查首行的同档交易。历史欠款、其他产品和空列表都不能代替本次交易。
+  const freePlan = !plans.length && Boolean(emailLabel) && labels.some(node => text(node) === 'ChatGPT Free' && outsideHistory(node));
+  let transactionStatus = '';
+  let paidProduct;
+  if (purchasedAmount) {
+    const table = [...document.querySelectorAll('table[aria-label="Transaction history"]')].find(rendered);
+    const first = table && [...table.querySelectorAll('tbody tr')].find(rendered);
+    if (first?.cells?.length >= 4) {
+      const [product, date, status, amount] = [...first.cells].map(text);
+      // 交易日期按账单时区显示，允许跨日，不能用往月同档已付记录跳过套餐检查。
+      const parts = date.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+      const day = parts && Date.UTC(+parts[3], +parts[1] - 1, +parts[2]);
+      const recent = parts && Math.abs(day / 86400000 - Math.floor(Date.now() / 86400000)) <= 1;
+      if (recent && (product === 'ChatGPT Pro' || product === 'ChatGPT Pro ' + purchasedAmount)
+          && Number(amount.replace(/^\$/, '')) === Number(purchasedAmount) && /^(Due|Paid)$/.test(status)) {
+        transactionStatus = status;
+        // 已付记录可先于顶部套餐更新。直接以这行可见的套餐和已付状态作为截图凭据。
+        if (status === 'Paid') {
+          paidProduct = first.cells[0];
+          // 发票链接覆盖整行，命中同一行内的链接也算可见。
+          if (inView(paidProduct, true, first) && inView(first.cells[2], true, first)) visiblePlan = paidProduct;
+        }
+      }
+    }
+  }
+  const plan = visiblePlan || paidProduct || plans[0];
   const ready = Boolean(emailLabel && plan) && !/Loading settings/i.test(document.body?.innerText || '');
   const emailVisible = inView(emailLabel) && inView(email);
   const planVisible = Boolean(visiblePlan);
@@ -57,7 +81,7 @@ export function inspectBillingProof() {
     const r = node.getBoundingClientRect();
     return [r.left, r.top, r.width, r.height].map(n => Math.round(n));
   });
-  return {billingOpen, ready, emailLoaded:Boolean(email), emailVisible, planVisible,
+  return {billingOpen, ready, freePlan, transactionStatus, emailLoaded:Boolean(email), emailVisible, planVisible,
     screenshotReady:ready && emailVisible && planVisible, layout:JSON.stringify(positions)};
 }
 

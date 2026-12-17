@@ -54,10 +54,12 @@ function entryFixture(){
 const source=(await readFile(new URL('../src/automation/gpt-upgrade.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'').replace(/^export /gm,'');
 
 async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), ignoreSelection=false,
-  savedAddress=false, pricingSelection=false, quoteDelay=4000, enableDelay=0, screenshotZoom}={}) {
+  savedAddress=false, pricingSelection=false, quoteDelay=4000, enableDelay=0, screenshotZoom, sync=false}={}) {
   let clock=0, phase='home', enteredAt, addressAt, selected='100', filled=false, entryClicks=0, optionClicks=0, seeAllClicks=0;
   let clicks=0, submitted=0, confirmed=0, pending=false;
   let zoom=0.75, reductions=0, captures=0, stableReads=0;
+  let firstRead, lastReload, version=0;
+  const reloads=[];
   const listeners=new Map();
   const context=vm.createContext({...plans,waitForSubscriptionPayment,AsyncLocalStorage,AbortController,
     completePostPurchase,setBillingBrowserZoom,readBillingBrowserZoom,process:{platform:'darwin'},
@@ -69,6 +71,18 @@ async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), igno
       assert.equal(params.url,'https://chatgpt.com/settings/billing');
       phase='billing';
       return {frameId:'billing'};
+    }
+    if (method==='Page.getFrameTree') {
+      if (clock-lastReload>=500) version=reloads.length;
+      return {frameTree:{frame:{url:'https://chatgpt.com/settings/billing',loaderId:'doc'+version}}};
+    }
+    if (method==='Page.reload') {
+      assert.equal(phase,'billing');
+      assert.equal(params.loaderId,'doc'+version);
+      assert.ok(!params.ignoreCache);
+      lastReload=clock;
+      reloads.push(clock-firstRead);
+      return {};
     }
     if (method==='Page.getLayoutMetrics') return {cssVisualViewport:{zoom}};
     if (method==='Input.dispatchKeyEvent' && params.type==='rawKeyDown') {
@@ -118,10 +132,20 @@ async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), igno
   context.verifyExistingStripeBillingAddress=savedAddress?address:assert.fail;
   context.readSubscribeOutcome=async()=>({});
   context.readSubscribeProgress=async()=>({success:clicks===1});
-  context.readBillingPanelState=async()=>{
+  context.readBillingPanelState=async(_page,purchasedAmount)=>{
+    assert.equal(purchasedAmount,amount);
+    firstRead ??= clock;
+    if (sync) {
+      assert.equal(version,reloads.length,'不能读刷新前的旧文档');
+      const elapsed=clock-firstRead;
+      if (sync==='refresh' && elapsed<6000) return {freePlan:true,emailLoaded:true};
+      const due=sync==='refresh' ? !version : sync==='early' && elapsed<4000;
+      if (due || clock-lastReload<2000)
+        return {ready:true,emailLoaded:true,screenshotReady:true,layout:'stable',transactionStatus:due?'Due':''};
+    }
     const visible=zoom===screenshotZoom;
     if (visible) stableReads++;
-    return {ready:true,emailLoaded:true,emailVisible:true,planVisible:visible,screenshotReady:visible,layout:String(zoom)};
+    return {ready:true,freePlan:Boolean(sync),emailLoaded:true,emailVisible:true,planVisible:visible,screenshotReady:visible,layout:String(zoom),transactionStatus:sync?'Paid':''};
   };
   context.saveViewportScreenshot=async()=>{
     assert.equal(confirmed,1);
@@ -140,6 +164,9 @@ async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), igno
     if (screenshotZoom) {
       assert.equal(result.screenshotStatus,'completed',result.screenshotError);
       assert.equal(captures,1);
+      assert.deepEqual(reloads,sync==='refresh'?[11000]:[]);
+      if (sync==='paid') assert.equal(clock-firstRead,250);
+      if (sync==='early') assert.equal(clock-firstRead,4250);
       assert.equal(reductions,screenshotZoom===0.75?0:1);
     }
   }
@@ -152,6 +179,25 @@ async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), igno
 
 test('充值确认后直达账单，75% 放得下立即截图，否则只降一档并按实际比例重新确认',async()=>{
   for (const screenshotZoom of [0.75,0.7,2/3]) await runFlow('100',{screenshotZoom});
+});
+
+test('只在连续待付五秒后刷新，空表不解锁；已付即截图，不等免费版标题更新且不重复付款',async()=>{
+  for (const sync of ['refresh','early','paid']) await runFlow('200',{screenshotZoom:0.75,sync});
+});
+
+test('待付复查共用原截止时间，剩余不足五秒时不刷新、不保存待付截图',async()=>{
+  let clock=596000, commands=0;
+  const context=vm.createContext({AsyncLocalStorage,AbortController,process:{platform:'darwin'},
+    Date:{now:()=>clock},setTimeout:(fn,ms)=>{clock+=ms;fn();},setBillingBrowserZoom:async()=>{}});
+  vm.runInContext(source,context);
+  context.navigateToBillingProof=async()=>true;
+  context.createOverlayDismissal=()=>async()=>false;
+  context.readBillingPanelState=async()=>({transactionStatus:'Due',screenshotReady:true});
+  const page={command:async()=>{commands++;}};
+  const result=await context.runWithTaskBudget(()=>context.captureAccountBillingProof(page,{purchasedAmount:200}),()=>true,600000);
+  assert.match(result.screenshotError,/超过 10 分钟/);
+  assert.equal(commands,0);
+  assert.equal(clock,600000);
 });
 
 test('三档 Pro 的暂估含税金额不阻止填卡，账单地址重算后精确匹配才提交一次',async()=>{

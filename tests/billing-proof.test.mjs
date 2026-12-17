@@ -34,8 +34,42 @@ function fixture({email = 'fixture@example.invalid', clipped = false, covered = 
     document:{body,documentElement:root,querySelectorAll:selector=>nodes.filter(n=>selector.split(',').includes(n.tag)),
       elementFromPoint:(x,y)=>covered?body:[...nodes].reverse().find(n=>n.rect.top<=y && n.rect.bottom>=y)},
   });
-  return {context, value, plan, panel, node, inspect:()=>vm.runInContext(`(${inspectBillingProof.toString()})()`,context)};
+  return {context, value, plan, panel, node, inspect:amount=>vm.runInContext(`(${inspectBillingProof.toString()})(${JSON.stringify(amount)})`,context)};
 }
+
+test('当前免费版和交易行分别识别，充值只核对首行同档交易，单截图不依赖交易',()=>{
+  const f=fixture();
+  f.context.Date={now:()=>Date.UTC(2026,11,17),UTC:Date.UTC};
+  const table=f.node('table','',100,f.panel);
+  const row=(product,status,amount,y)=>{
+    const r=f.node('tr','',y,table);
+    r.cells=[product,'12/17/2026',status,amount].map(value=>f.node('td',value,y,r));
+    f.node('a','',y,r);
+    return r;
+  };
+  const latest=row('ChatGPT Pro 200','Due','$200.00',100);
+  const old=row('ChatGPT Pro 200','Due','$200.00',140);
+  table.querySelectorAll=selector=>selector==='tbody tr'?[latest,old]:[];
+  const query=f.context.document.querySelectorAll;
+  f.context.document.querySelectorAll=selector=>selector==='table[aria-label="Transaction history"]'?[table]:query(selector);
+  f.plan.textContent='ChatGPT Free';
+  assert.equal(f.inspect('200').freePlan,true);
+  assert.equal(f.inspect('200').transactionStatus,'Due');
+  assert.equal(f.inspect('100').transactionStatus,'');
+  f.plan.textContent='ChatGPT Pro 200';
+  assert.equal(f.inspect().screenshotReady,true);
+  assert.equal(f.inspect().transactionStatus,'');
+  latest.cells[2].textContent='Paid';
+  assert.equal(f.inspect(200).transactionStatus,'Paid');
+  f.plan.textContent='ChatGPT Free';
+  assert.equal(f.inspect(200).screenshotReady,true);
+  assert.equal(f.inspect().screenshotReady,false);
+  latest.cells[1].textContent='11/17/2026';
+  assert.equal(f.inspect(200).screenshotReady,false);
+  latest.cells[1].textContent='12/17/2026';
+  latest.cells[0].textContent='ChatGPT Plus';
+  assert.equal(f.inspect(200).transactionStatus,'');
+});
 
 test('旧套餐在交易表里不能代替当前套餐，首个候选被裁切时仍检查后续可见标题',()=>{
   const f=fixture();

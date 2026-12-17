@@ -1995,8 +1995,8 @@ async function readSettingsPageState(page) {
   })()`);
 }
 
-async function readBillingPanelState(page) {
-  return evaluate(page, `(${inspectBillingProof.toString()})()`);
+async function readBillingPanelState(page, purchasedAmount) {
+  return evaluate(page, `(${inspectBillingProof.toString()})(${JSON.stringify(purchasedAmount)})`);
 }
 
 async function saveViewportScreenshot(page, email) {
@@ -2147,7 +2147,24 @@ async function navigateToBillingProof(page, onStep) {
   }, Boolean, ROW_TIMEOUT_MILLISECONDS, '账单页尚未就绪', 500) === 'direct';
 }
 
-async function captureAccountBillingProof(page, { email, debugPort }, onStep = () => {}) {
+// 只刷新本标签的账单文档。页面已切走时禁止重载，尤其不能重新提交结账页。
+async function refreshBillingProof(page, onStep) {
+  const billing = /^https:\/\/chatgpt\.com\/settings\/billing(?:[?#]|$)/;
+  const {frameTree:{frame}} = await page.command('Page.getFrameTree');
+  if (!frame.loaderId || !billing.test(frame.url)) return navigateToBillingProof(page, onStep);
+  onStep('正在刷新账单页，复查套餐和交易状态');
+  await page.command('Page.reload', {loaderId:frame.loaderId});
+  // 刷新指令返回时旧页面仍可能可读，等新文档接管再检查，沿用整行截止时间。
+  await waitForValue(async () => {
+    const {frameTree:{frame:next}} = await page.command('Page.getFrameTree');
+    if (!next.loaderId || next.loaderId === frame.loaderId) return false;
+    if (!billing.test(next.url) || next.unreachableUrl) throw new Error('刷新后未能打开账单页');
+    return true;
+  }, Boolean, ROW_TIMEOUT_MILLISECONDS, '等待账单页刷新');
+  return true;
+}
+
+async function captureAccountBillingProof(page, { email, debugPort, purchasedAmount }, onStep = () => {}) {
   let extra = null;
   let homePage;
   try {
@@ -2191,10 +2208,31 @@ async function captureAccountBillingProof(page, { email, debugPort }, onStep = (
     let lastReason = '';
     let clippedLayout = '';
     let reduced = false;
+    let awaitingPaid = false;
+    let refreshAt = 0;
     // 网络慢时邮箱值可能晚于标题；只用整行剩余时间等待，未入镜或超时不能保存缺邮箱的截图。
     await waitForValue(async () => {
       await dismissBillingPopup();
-      const state = await readBillingPanelState(homePage);
+      const state = await readBillingPanelState(homePage, purchasedAmount);
+      // 没有交易记录不阻塞截图。明确见过待付后，刷新时的空表不能充当已付凭据。
+      const due = purchasedAmount && state.transactionStatus === 'Due';
+      if (due) awaitingPaid = true;
+      if (state.transactionStatus === 'Paid') awaitingPaid = false;
+      if (!due) refreshAt = 0;
+      if (awaitingPaid) {
+        stableLayout = clippedLayout = '';
+        const reason = due ? '本次交易显示待付，持续 5 秒后刷新账单' : '等待本次交易状态重新显示';
+        if (lastReason !== reason) onStep(`等待截图，${reason}`);
+        lastReason = reason;
+        // 只在连续待付 5 秒后刷新，期间转已付立即走截图；加载中不刷新，也不重置整行时限。
+        if (due && !refreshAt) refreshAt = Date.now() + 5000;
+        if (due && Date.now() >= refreshAt) {
+          if (!await refreshBillingProof(homePage, onStep)) throw new Error('未能重新打开账单页');
+          refreshAt = 0;
+          dismissBillingPopup = createOverlayDismissal(homePage, onStep, 'billing');
+        }
+        return false;
+      }
       const zoom = await readBillingBrowserZoom(homePage);
       const percent = Math.round(zoom * 100);
       const acceptedZoom = [75, 70, 67].includes(percent);
@@ -2213,6 +2251,7 @@ async function captureAccountBillingProof(page, { email, debugPort }, onStep = (
         stableLayout = '';
         const reason = !Number.isFinite(zoom) ? '浏览器未返回缩放比例'
           : !acceptedZoom ? `当前缩放为 ${percent}%，等待账单页缩放恢复`
+          : !state.ready && state.freePlan ? '当前套餐仍为免费版，等待账单同步'
           : !state.ready ? '账单内容尚未加载完成'
           : !state.emailLoaded ? '账单邮箱尚未加载'
           : !state.emailVisible ? '账单邮箱被遮挡或未完整入镜'
@@ -2722,7 +2761,9 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
     // 仅明确支付成功后才进入附加任务，点击/处理中/拒付都不能当作成功。
     proofContext.onPaymentConfirmed();
     onStep('支付成功，开始处理已勾选的附加选项');
-    return await runPostPurchaseActions(page, profile, row, proofContext, onStep, onStatus);
+    return await runPostPurchaseActions(page, profile, row, {
+      ...proofContext, purchasedAmount:adsMode ? selection.amount : undefined,
+    }, onStep, onStatus);
   } finally {
     page.close();
   }
@@ -2732,7 +2773,9 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
 async function runPostPurchaseActions(page, profile, row, proofContext, onStep, onStatus) {
   const browserName = proofContext.rechargeType === 'bit' ? '比特浏览器' : 'AdsPower';
   return await completePostPurchase(proofContext.additionalOptions,
-      () => captureAccountBillingProof(page, { email: row.email, debugPort: profile.debugPort }, onStep), onStep, {
+      () => captureAccountBillingProof(page, {
+        email:row.email, debugPort:profile.debugPort, purchasedAmount:proofContext.purchasedAmount,
+      }, onStep), onStep, {
         exportCpa: onProgress => exportCodexCredential(createCodexDriver({
           manager:page, debugPort:profile.debugPort, isActive:proofContext.isActive, onStep, onVerification:onStatus, browserName,
           connectCdp, getTargets, evaluate, mouseClick, clearFocusedField, typeWithKeyboard, dispatchKey, sleep,
