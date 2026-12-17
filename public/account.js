@@ -94,6 +94,26 @@ export async function submitWindowEmail({serial:serialNumber,email},settings,sig
   throw new Error('连接已中断');
 }
 
+export async function runAccountQueue(pending,concurrency,settings,signal,refresh=()=>{}) {
+  let nextIndex = 0;
+  async function work() {
+    // 同步领取下标，从任一空位补下一行，停止后不会再打开新窗口。
+    while (!signal.aborted && nextIndex < pending.length) {
+      const row = pending[nextIndex++];
+      row.update('opening','正在打开窗口');
+      try {
+        await submitWindowEmail(row,settings,signal,row.update);
+      } catch {
+        if (signal.aborted) row.update('stopped','已停止等待');
+        else row.update('failed','连接中断，无法确认关窗，暂停此并发位');
+        // 断流后服务端无法再确认关窗，该工作线程不能继续领下一行。
+        return;
+      } finally { refresh(); }
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(concurrency,pending.length)},work));
+}
+
 function setupAccounts() {
   const get = id=>document.getElementById('account-' + id);
   const labels = {pending:'待执行',opening:'打开中',waiting:'等待确认',manual:'等待手动关闭',failed:'未通过',
@@ -160,22 +180,7 @@ function setupAccounts() {
     controller = new AbortController();
     const {signal} = controller;
     refresh();
-    let nextIndex = 0;
-    async function work() {
-      // 同步领取下标，从任一空位补下一行，停止后不会再打开新窗口。
-      while (!signal.aborted && nextIndex < pending.length) {
-        const row = pending[nextIndex++];
-        row.update('opening','正在打开窗口');
-        try {
-          await submitWindowEmail(row,settings,signal,row.update);
-        } catch {
-          if (signal.aborted) row.update('stopped','已停止等待');
-          else row.update('failed','连接中断，请核对本机服务和设置');
-        }
-        refresh();
-      }
-    }
-    try { await Promise.all(Array.from({length:Math.min(concurrency,pending.length)},work)); }
+    try { await runAccountQueue(pending,concurrency,settings,signal,refresh); }
     finally { controller = null; refresh(); }
   }
   get('template').onclick = async ()=>{

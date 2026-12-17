@@ -180,47 +180,34 @@ export function inspectEmailStep(expected) {
 const navigationInterrupted = error=>/execution context was destroyed|cannot find context|inspected target navigated/i.test(error.message);
 const samePoint = (a,b)=>a && b && Math.hypot(a.x-b.x,a.y-b.y) < 2;
 
-async function waitForPasswordEntry(page,{readForm,signal,report,browser,pause,now}) {
-  // 提交邮箱后最多等 30 秒，防止页面未跳转时长时间占用该行。
-  const duration = 30000;
-  const deadline = now() + duration;
-  const timer = new AbortController();
-  const phaseSignal = AbortSignal.any([signal,timer.signal]);
+async function waitForPasswordEntry(page,{readForm,signal,report,browser,pause}) {
+  // 慢网络下验证页可能很晚才出现，每三秒重读一次，沿用账号行的截止时间。
   let previousPoint, clicked = false;
-  const timeoutMessage = ()=>clicked ? '30 秒内未看到密码输入框，请在窗口中确认' : '30 秒内未确认密码登录入口，请在窗口中处理';
-  async function poll() {
-    while (now() < deadline) {
-      phaseSignal.throwIfAborted();
-      const state = await readForm();
-      phaseSignal.throwIfAborted();
-      if (now() >= deadline) break;
-      if (state.passwordReady) return '';
-      if (state.otherAccount) return '验证页面的邮箱与当前行不一致，已停止';
-      if (state.inbox) report('waiting',clicked ? '已点使用密码继续，等待密码框' : '已进入邮箱验证页，正在定位使用密码继续');
-      if (!clicked && samePoint(previousPoint,state.passwordChoice)) {
-        clicked = true;
-        await browser.mouseClick(page,state.passwordChoice);
-        report('waiting','已点使用密码继续，等待密码框');
-      }
-      previousPoint = state.passwordChoice;
-      const remaining = deadline - now();
-      if (remaining > 0) await pause(Math.min(1000,remaining),undefined,{signal:phaseSignal});
+  for (;;) {
+    signal.throwIfAborted();
+    const state = await readForm();
+    signal.throwIfAborted();
+    if (state.otherAccount) return '验证页面的邮箱与当前行不一致，已停止';
+    if (state.passwordReady) return '';
+    if (!clicked && samePoint(previousPoint,state.passwordChoice)) {
+      clicked = true;
+      await browser.mouseClick(page,state.passwordChoice);
+      report('waiting','已点使用密码继续，等待密码框');
+    } else if (!clicked) {
+      report('waiting','等待使用密码继续按钮，每 3 秒检查一次');
     }
-    return timeoutMessage();
+    previousPoint = state.passwordChoice;
+    await pause(3000,undefined,{signal});
   }
-  try {
-    // 页面调试命令无响应时也到期结束，结束时只关闭当前行的调试连接。
-    return await Promise.race([poll(),wait(duration,undefined,{signal:phaseSignal}).then(timeoutMessage)]);
-  } finally { timer.abort(); }
 }
 
-export async function submitAccountEmail(page, {email,signal,report,browser,pause=wait,now=Date.now}) {
+export async function submitAccountEmail(page, {email,signal,report,browser,pause=wait}) {
   const read = expression=>browser.evaluate(page,expression).catch(error=>{
     if (navigationInterrupted(error)) return {};
     throw error;
   });
   const readForm = ()=>read(`(${inspectEmailStep.toString()})(${JSON.stringify(email)})`);
-  const awaitPassword = ()=>waitForPasswordEntry(page,{readForm,signal,report,browser,pause,now});
+  const awaitPassword = ()=>waitForPasswordEntry(page,{readForm,signal,report,browser,pause});
   let entryClicked = false, previous, typed = false, repaired = false;
   for (;;) {
     signal.throwIfAborted();
@@ -321,18 +308,21 @@ export async function waitForAccountClose(options, originalPort, report, pause=w
     signal.throwIfAborted();
     // 关闭标签或查询失败不能当作完成，只有该编号确认非运行中才完成。
     if (port === null) return '';
-    if (port !== undefined && port !== originalPort) return '该编号已切换窗口，未确认原窗口关闭';
-    if (port === originalPort) report('manual','请手动登录，完成后关闭该浏览器窗口');
+    if (port !== undefined) {
+      if (originalPort && port !== originalPort) return '该编号已切换窗口，未确认原窗口关闭';
+      report('manual','请手动登录，完成后关闭该浏览器窗口');
+    }
     await pause(3000,undefined,{signal});
   }
 }
 
-export async function openAccount(config, browser, report, signal) {
+export async function openAccount(config, browser, report, signal, onWindow = ()=>{}) {
   let failure = '无法查询窗口，请检查本机指纹浏览器及接口密钥';
   const options = {...config,signal};
   let page, occupiedPort;
   try {
     let port = await activePort(options);
+    onWindow();
     if (!port) {
       failure = '浏览器启动请求失败';
       // 账号任务保留环境自带的检测页，地址和端口由客户端按当前环境生成。
@@ -406,10 +396,10 @@ export async function handleAccount({request,response,parseBody,send,busyProfile
   busyProfiles.add(key);
   const controller = new AbortController();
   response.once('close',()=>controller.abort());
-  // 启动和人工处理共用整行十分钟，超时释放编号。
+  // 十分钟后停止自动操作。窗口还在时只观察关闭状态，不能提前补开下一行。
   const budget = 600000;
   const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(budget)]);
-  let last, waitingForClose = false;
+  let last, waitingForClose = false, mayBeOpen = false;
   const report = (status,message) => {
     if (status === 'manual') waitingForClose = true;
     if (!response.destroyed && last !== message) response.write(JSON.stringify({status,message}) + '\n');
@@ -418,12 +408,24 @@ export async function handleAccount({request,response,parseBody,send,busyProfile
   try {
     response.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-store'});
     report('opening','正在定位窗口');
-    const reason = await browser.runWithTaskBudget(()=>openAccount(config,browser,report,signal),()=>!signal.aborted,Date.now()+budget,signal);
-    if (signal.aborted) {
-      const pending = waitingForClose ? '未检测到窗口关闭' : config.email ? '未打开密码输入页' : '未确认登录';
-      report('failed',`十分钟内${pending}，已停止等待`);
+    let reason = await browser.runWithTaskBudget(
+      ()=>openAccount(config,browser,report,signal,()=>{mayBeOpen=true;}),
+      ()=>!signal.aborted,Date.now()+budget,signal);
+    if (controller.signal.aborted) return;
+    if (signal.aborted) reason = waitingForClose ? '' : '自动操作已超时';
+    // 只有确认窗口关闭才能归还并发位。识别失败、调试断开和超时均不能当成关窗。
+    if (config.email && mayBeOpen && (reason || signal.aborted)) {
+      const notice = reason;
+      try {
+        await waitForAccountClose({...config,signal:controller.signal},null,(status,message)=>{
+          report(status,notice ? notice + '，' + message : message);
+        });
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        throw error;
+      }
     }
-    else if (!reason && config.email) report('completed','已检测到该浏览器窗口关闭');
+    if (!reason && config.email) report('completed','已检测到该浏览器窗口关闭');
     else report(reason ? 'failed' : 'completed',reason || '首页已连续三次确认登录');
   } finally {
     busyProfiles.delete(key);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {buildAccountTemplate,readAccountFile,submitWindowEmail,parseAccountIds} from '../public/account.js';
+import {buildAccountTemplate,readAccountFile,submitWindowEmail,parseAccountIds,runAccountQueue} from '../public/account.js';
 import {accountConfig,accountTarget,monitorAccount,openAccount,handleAccount,submitAccountEmail,waitForAccountClose,findAccountRows} from '../src/automation/account.mjs';
 import {accountBrowser} from '../src/automation/gpt-upgrade.mjs';
 
@@ -151,7 +151,7 @@ test('并行打开不同编号时拒绝共用调试端口，结束后可再次�
   assert.equal(connections,2);
 });
 
-test('邮箱匹配才提交，每秒检查跳转，密码选项出现后只点一次并停在密码框',async()=>{
+test('邮箱匹配才提交，每三秒检查跳转，密码选项出现后只点一次并停在密码框',async()=>{
   const entry={x:50,y:700}, field={x:400,y:490}, submit={x:400,y:560}, passwordChoice={x:400,y:680};
   const email='one@example.invalid', actions=[];
   let attempts=0, elapsed=0, emailSubmittedAt=0, passwordClickedAt=0;
@@ -183,30 +183,32 @@ test('邮箱匹配才提交，每秒检查跳转，密码选项出现后只点�
     async dispatchKey(_,key) { assert.equal(key,'Tab'); focused=false; },
   };
   const signal = AbortSignal.timeout(3000);
-  assert.equal(await submitAccountEmail({}, {email,signal,browser,report(){},now:()=>elapsed,pause:async(ms)=>{
-    assert.equal(ms,1000);
+  assert.equal(await submitAccountEmail({}, {email,signal,browser,report(){},pause:async(ms)=>{
+    assert.equal(ms,emailSubmittedAt ? 3000 : 1000);
     elapsed+=ms;
     assert.ok(elapsed < 20000);
     if (phase === 'transition' && elapsed-emailSubmittedAt >= 5000) phase='inbox';
     if (passwordClickedAt && elapsed-passwordClickedAt >= 2000) phase='password';
   }}),'');
-  assert.equal(passwordClickedAt-emailSubmittedAt,6000);
+  assert.equal(passwordClickedAt-emailSubmittedAt,9000);
   assert.deepEqual(actions,[entry,field,'输入邮箱',field,'清空邮箱','输入邮箱',submit,passwordChoice]);
 });
 
-test('已有邮箱验证页可继续，等满 30 秒仍无密码选项就停止',async()=>{
+test('慢网络超过 30 秒后才显示按钮，每三秒检查并在坐标稳定后只点一次',async()=>{
   let elapsed=0, clicks=0;
   const result=await submitAccountEmail({}, {
-    email:'one@example.invalid',signal:new AbortController().signal,report(){},now:()=>elapsed,
+    email:'one@example.invalid',signal:new AbortController().signal,report(){},
     browser:{
-      async evaluate(){return {next:true,inbox:true};},
-      async mouseClick(){clicks++;},
+      async evaluate(){
+        if (elapsed>=51000) return {passwordReady:true};
+        return {next:true,inbox:true,passwordChoice:elapsed>=45000?{x:10,y:20}:null};
+      },
+      async mouseClick(){assert.equal(elapsed,48000);clicks++;},
     },
-    pause:async ms=>{assert.equal(ms,1000); elapsed+=ms;},
+    pause:async ms=>{assert.equal(ms,3000); elapsed+=ms;assert.ok(elapsed<=51000);},
   });
-  assert.match(result,/30 秒内/);
-  assert.equal(elapsed,30000);
-  assert.equal(clicks,0);
+  assert.equal(result,'');
+  assert.equal(clicks,1);
 });
 
 test('已有密码页只有在邮箱匹配时才能开始等待窗口关闭',async()=>{
@@ -276,4 +278,56 @@ test('账号核对与充值续费按编号互斥，断开后释放当前行且�
   busyProfiles.delete('ads:9');
   await handleAccount(args);
   assert.deepEqual([...busyProfiles],['ads:1']);
+});
+
+test('并发五个窗口，人工关一个只补一个，断流不补位，始终使用对应行邮箱',async t=>{
+  const rows=Array.from({length:7},(_,i)=>({serial:String(i+1),email:(i+1)+'@example.invalid',update(){}}));
+  const streams=new Map(), opened=[];
+  t.mock.method(globalThis,'fetch',async(_,options)=>{
+    const {serialNumber,email}=JSON.parse(options.body);
+    opened.push([serialNumber,email]);
+    return new Response(new ReadableStream({start(c){
+      streams.set(serialNumber,c);
+      c.enqueue(new TextEncoder().encode('{"status":"manual","message":"等待关闭"}\n'));
+    }}));
+  });
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  const close=serial=>{
+    const stream=streams.get(serial);
+    stream.enqueue(new TextEncoder().encode('{"status":"completed","message":"已关闭"}\n'));
+    stream.close();
+  };
+  const running=runAccountQueue(rows,5,{},new AbortController().signal);
+  await tick();
+  assert.equal(opened.length,5);
+  streams.get('2').close();
+  await tick();
+  assert.equal(opened.length,5);
+  close('4');
+  await tick();
+  assert.equal(opened.length,6);
+  close('1');
+  await tick();
+  assert.deepEqual(opened,rows.map(r=>[r.serial,r.email]));
+  for(const id of ['3','5','6','7'])close(id);
+  await running;
+});
+
+test('页面断开后保留编号和并发位，只有窗口关闭才结束响应',async t=>{
+  let checks=0;
+  const busyProfiles=new Set(), events=[];
+  const response=Object.assign(new EventEmitter(),{writeHead(){},write(line){events.push(JSON.parse(line));},end(){}});
+  t.mock.method(globalThis,'fetch',async()=>{
+    checks++;
+    return Response.json({code:0,data:{status:checks<3?'Active':'Inactive',debug_port:'1234'}});
+  });
+  const browser={runWithTaskBudget:fn=>fn(),getTargets:async()=>{throw Error('连接断开');}};
+  const running=handleAccount({request:{headers:{'content-type':'application/json'}},response,browser,busyProfiles,
+    parseBody:async()=>({serialNumber:'99',email:'one@example.invalid'})});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(events.at(-1).status,'manual');
+  assert.equal(busyProfiles.has('ads:99'),true);
+  await running;
+  assert.equal(checks,3);
+  assert.equal(busyProfiles.size,0);
 });
