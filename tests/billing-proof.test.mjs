@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {inspectBillingProof, setBillingBrowserZoom, readBillingBrowserZoom} from '../src/automation/billing-proof.mjs';
 
-function fixture({email = 'fixture@example.invalid', clipped = false, covered = false, loading = false} = {}) {
+function fixture({email = 'fixture@example.invalid', clipped = false, covered = false, loading = ''} = {}) {
   const nodes = [];
   function node(tag, text, top, parent, extra = {}) {
     const n = {tag, textContent:text, parentElement:parent,
@@ -16,7 +16,7 @@ function fixture({email = 'fixture@example.invalid', clipped = false, covered = 
     return n;
   }
   const root = node('html', '', 0, null);
-  const body = node('body', '', 0, root, {innerText:loading?'Loading transactions':''});
+  const body = node('body', '', 0, root, {innerText:loading});
   const panel = node('section', '', 0, body, {
     rect:{left:0,right:800,top:0,bottom:clipped?200:600,width:800,height:clipped?200:600},
     style:{overflowY:'auto'},
@@ -51,8 +51,16 @@ test('已进入 Billing 时先允许缩放，邮箱尚未渲染不阻塞进入�
   assert.equal(f.inspect().screenshotReady,false);
 });
 
-test('邮箱被滚动容器裁切、遮挡或仍加载中时不能误判截图就绪', () => {
-  for(const options of [{clipped:true},{covered:true},{loading:true},{email:'Loading…'}]) {
+test('交易列表仍在同步或为空时允许截图，但仍需套餐和邮箱完整入镜', () => {
+  for (const loading of ['Loading transactions…','No transactions']) {
+    assert.equal(fixture({loading}).inspect().screenshotReady,true);
+    assert.equal(fixture({loading,email:''}).inspect().screenshotReady,false);
+    assert.equal(fixture({loading,covered:true}).inspect().screenshotReady,false);
+  }
+});
+
+test('邮箱被滚动容器裁切、遮挡或设置仍加载中时不能误判截图就绪', () => {
+  for(const options of [{clipped:true},{covered:true},{loading:'Loading settings'},{email:'Loading…'}]) {
     assert.equal(fixture(options).inspect().screenshotReady,false,JSON.stringify(options));
   }
   const f=fixture();f.context.location.origin='https://example.invalid';

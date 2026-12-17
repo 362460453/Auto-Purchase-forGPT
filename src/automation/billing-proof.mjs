@@ -33,7 +33,8 @@ export function inspectBillingProof() {
     email = matches.find(node => !matches.some(other => other !== node && node.contains(other)));
     if (email) break;
   }
-  const ready = Boolean(emailLabel && plan) && !/Loading (settings|transactions)/i.test(document.body?.innerText || '');
+  // 付款后交易列表可能仍在同步，截图不等交易记录。下载发票仍单独核对最新交易。
+  const ready = Boolean(emailLabel && plan) && !/Loading settings/i.test(document.body?.innerText || '');
   const emailVisible = inView(emailLabel) && inView(email);
   const planVisible = inView(plan);
   const positions = [plan, emailLabel, email].map(node => {
