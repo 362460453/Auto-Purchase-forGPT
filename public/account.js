@@ -119,7 +119,7 @@ function setupAccounts() {
   const labels = {pending:'待执行',opening:'打开中',waiting:'等待确认',manual:'等待手动关闭',failed:'未通过',
     completed:'已完成',stopped:'已停止',unavailable:'无法执行'};
   const isComplete = row=>row.status === 'completed';
-  const canRun = row=>Boolean(row.email) && !isComplete(row);
+  const canRun = row=>Boolean(row.email) && ['pending','failed','stopped'].includes(row.status);
   let rows = [], controller, importing = false, lookupTimer, lookup;
   function refresh() {
     const done = rows.filter(isComplete).length;
@@ -128,9 +128,13 @@ function setupAccounts() {
     get('file').disabled = busy;
     get('ids').disabled = importing || Boolean(controller);
     get('concurrency').disabled = busy;
-    for (const row of rows) row.button.disabled = busy || !canRun(row);
+    const lastRunnable = rows.findLastIndex(canRun);
+    rows.forEach((row,index)=>{
+      row.button.disabled = busy || !canRun(row);
+      row.continueButton.disabled = busy || index > lastRunnable;
+    });
     get('stop').disabled = !controller;
-    get('run').disabled = busy || !rows.some(canRun);
+    get('run').disabled = busy || lastRunnable < 0;
   }
   function showError(message) {
     get('error').textContent = message;
@@ -155,14 +159,22 @@ function setupAccounts() {
       button.type = 'button';
       button.className = 'secondary';
       button.textContent = '单行执行';
-      tr.insertCell().append(button);
-      const row = {serial,email,button,update(status,message) {
+      const continueButton = document.createElement('button');
+      continueButton.type = 'button';
+      continueButton.className = 'row-continue';
+      continueButton.textContent = '从本行继续';
+      continueButton.title = '按当前并发数从本行向下执行，跳过已完成和无法执行的行';
+      const actions = tr.insertCell();
+      actions.className = 'row-actions';
+      actions.append(button,continueButton);
+      const row = {serial,email,button,continueButton,update(status,message) {
         row.status = state.dataset.status = status;
         state.textContent = labels[status];
         detail.textContent = message;
       }};
       row.update(lookupError ? 'unavailable' : 'pending',lookupError || '—');
       button.onclick = ()=>run([row]);
+      continueButton.onclick = ()=>runFrom(index);
       return row;
     });
   }
@@ -255,14 +267,15 @@ function setupAccounts() {
       }
     },350);
   };
-  get('run').onclick = ()=>{
+  function runFrom(index) {
     const concurrency = get('concurrency').valueAsNumber;
     if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 10) {
       showError('并发数请输入 1 到 10 之间的整数');
       return;
     }
-    return run(rows,concurrency);
-  };
+    return run(rows.slice(index),concurrency);
+  }
+  get('run').onclick = ()=>runFrom(0);
   get('stop').onclick = ()=>controller?.abort();
 }
 

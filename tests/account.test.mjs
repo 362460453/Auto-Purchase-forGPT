@@ -331,3 +331,51 @@ test('页面断开后保留编号和并发位，只有窗口关闭才结束响�
   assert.equal(checks,3);
   assert.equal(busyProfiles.size,0);
 });
+
+test('从本行继续沿用并发数和原行顺序，跳过已完成行，执行中锁定按钮',async t=>{
+  const table=[], controls=new Map();
+  const get=id=>{
+    if (!controls.has(id)) controls.set(id,{});
+    return controls.get(id);
+  };
+  Object.assign(get('account-rows'),{
+    replaceChildren(){table.length=0;},
+    closest:()=>({classList:{toggle(){}}}),
+    insertRow(){
+      const cells=[];
+      table.push(cells);
+      return {insertCell(){
+        const cell={dataset:{},append(...buttons){this.buttons=buttons;}};
+        cells.push(cell);
+        return cell;
+      }};
+    },
+  });
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'document');
+  t.after(()=>{if(previous) Object.defineProperty(globalThis,'document',previous);else delete globalThis.document;});
+  globalThis.document={getElementById:get,createElement:()=>({})};
+  t.mock.method(globalThis,'fetch',async(_,options)=>{
+    const row=JSON.parse(options.body);
+    opened.push([row.serialNumber,row.email]);
+    return new Response('{"status":"completed","message":"已关闭"}\n');
+  });
+  const opened=[];
+  const settings=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getItem:()=>null}});
+  t.after(()=>{if(settings)Object.defineProperty(globalThis,'localStorage',settings);else delete globalThis.localStorage;});
+  await import('../public/account.js?continue-test');
+  const file=csvFile([header,...[71,88,31,15,46].map(id=>id+','+id+'@example.invalid,,,')].join('\n'));
+  await get('account-file').onchange({target:{files:[file]}});
+  get('account-concurrency').valueAsNumber=2;
+  const buttons=table.map(cells=>cells[8].buttons);
+  await buttons[2][0].onclick();
+  opened.length=0;
+  assert.equal(buttons[1][1].textContent,'从本行继续');
+  const running=buttons[1][1].onclick();
+  assert.ok(buttons.every(pair=>pair.every(button=>button.disabled)));
+  assert.deepEqual(opened.map(row=>row[0]),['88','15']);
+  await running;
+  assert.deepEqual(opened,['88','15','46'].map(id=>[id,id+'@example.invalid']));
+  assert.equal(buttons[0][1].disabled,false);
+  assert.ok(buttons.slice(1).every(pair=>pair[1].disabled));
+});
