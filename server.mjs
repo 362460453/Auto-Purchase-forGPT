@@ -4,7 +4,8 @@ import {createTaskHistory} from './src/task-history.mjs';
 import {appendFile, mkdir, readFile, readdir} from 'node:fs/promises';
 import {extname, isAbsolute, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {runUpgradeJob, runAdditionalJob, runAdditionalBatch, runRenewalBatch} from './src/automation/gpt-upgrade.mjs';
+import {handleAccount} from './src/automation/account.mjs';
+import {accountBrowser, runUpgradeJob, runAdditionalJob, runAdditionalBatch, runRenewalBatch} from './src/automation/gpt-upgrade.mjs';
 import {resolveBitBrowserWindowIds} from './src/automation/bitbrowser.mjs';
 import {resolveProSelection} from './src/automation/pro-plans.mjs';
 import {resolveAdditionalOptions} from './src/automation/post-purchase.mjs';
@@ -151,6 +152,10 @@ http.createServer(async (request, response) => {
 }).listen(port, '127.0.0.1', () => console.log(`GPT upgrade console: http://127.0.0.1:${port}`));
 
 async function handleRequest(request, response) {
+  if (request.method === 'POST' && request.url === '/api/accounts/open') {
+    return handleAccount({request,response,parseBody,send,busyProfiles,
+      browser:accountBrowser});
+  }
   const resultMatch = request.url.match(/^\/api\/jobs\/([a-zA-Z0-9-]+)\/results$/);
   if (request.method === 'GET' && resultMatch) {
     const result = privateResults.read(resultMatch[1], String(request.headers.authorization || '').replace(/^Bearer /, ''));

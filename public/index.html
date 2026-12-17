@@ -17,6 +17,8 @@
       <label for="task-mode-purchase">充值</label>
       <input id="task-mode-renewal" type="radio" name="task-mode" value="renewal" aria-controls="renewal-panel" autocomplete="off">
       <label for="task-mode-renewal">续费</label>
+      <input id="task-mode-account" type="radio" name="task-mode" value="account" aria-controls="account-panel" autocomplete="off">
+      <label for="task-mode-account">账号</label>
       <span class="task-mode-thumb" aria-hidden="true"></span>
     </fieldset>
     <section id="purchase-panel" class="panel">
@@ -77,6 +79,27 @@
         <div id="recent-renewals" class="recent-jobs">正在读取任务历史…</div>
       </section>
     </section>
+    <section id="account-panel" class="panel" aria-label="账号登录">
+      <div class="choices">
+        <label class="file-control">账号文件<input id="account-file" type="file" accept=".xlsx,.csv"></label>
+        <button id="account-template" type="button" class="secondary">下载账号模板</button>
+      </div>
+      <p id="account-filename" class="file-name" role="status">尚未选择文件</p>
+      <p class="dialog-note">每行填写一个 adsid 和邮箱，编号可以不连续。密码、双重验证和快速接码仅显示填写状态。</p>
+      <p class="dialog-note">使用设置中的指纹浏览器（AdsPower）。按顺序打开窗口，请在对应窗口完成登录和验证。每行最多等待 10 分钟，停止等待会保留窗口。</p>
+      <div id="account-error" role="alert" class="validation" hidden></div>
+      <div class="main-actions">
+        <button id="account-run" type="button" disabled>依次打开并核对</button>
+        <button id="account-stop" type="button" class="secondary" disabled>停止等待</button>
+        <span id="account-summary" role="status"></span>
+      </div>
+      <div class="table-wrap">
+        <table aria-label="账号登录列表">
+          <thead><tr><th>行号</th><th>adsid</th><th>邮箱</th><th>gpt密码</th><th>gpt2fa</th><th>快速接码</th><th>登录状态</th><th>详情</th><th>操作</th></tr></thead>
+          <tbody id="account-rows"><tr><td colspan="9">请选择 Excel 或 CSV 账号文件。</td></tr></tbody>
+        </table>
+      </div>
+    </section>
   </main>
   <div id="reason-zoom" class="reason-zoom" role="dialog" aria-label="失败原因" hidden><div class="reason-actions"><strong>失败原因</strong><button id="copy-reason" type="button" class="secondary">复制全文</button></div><div id="reason-text"></div><div id="reason-copy-status" role="status"></div></div>
   <div id="screenshot-zoom" class="screenshot-zoom" hidden><img alt="Billing 截图"></div>
@@ -120,5 +143,6 @@
   <script type="module" src="/diagnostics.js"></script>
   <script type="module" src="/app.js"></script>
   <script type="module" src="/renewal.js"></script>
+  <script type="module" src="/account.js"></script>
 </body>
 </html>

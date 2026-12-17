@@ -5,7 +5,7 @@
 .task-mode {
   position: relative;
   display: inline-grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   isolation: isolate;
   margin: 0 0 10px;
   padding: 3px;
@@ -30,17 +30,24 @@
 .task-mode-thumb {
   position: absolute;
   inset: 3px auto 3px 3px;
-  width: calc(50% - 3px);
+  width: calc((100% - 6px) / 3);
   border-radius: 6px;
   background: #fff;
   box-shadow: 0 1px 2px #17201f1f;
   transition: transform 180ms ease;
 }
+#task-mode-account:checked ~ .task-mode-thumb { transform: translateX(200%); }
 #task-mode-renewal:checked ~ .task-mode-thumb { transform: translateX(100%); }
 @media (prefers-reduced-motion: reduce) { .task-mode-thumb { transition: none; } }
-#renewal-panel { display: none; }
-.shell:has(#task-mode-renewal:checked) :is(#purchase-panel, #purchase-footer) { display: none; }
+#renewal-panel, #account-panel { display: none; }
+.shell:not(:has(#task-mode-purchase:checked)) :is(#purchase-panel, #purchase-footer) { display: none; }
 .shell:has(#task-mode-renewal:checked) #renewal-panel { display: block; }
+.shell:has(#task-mode-account:checked) #account-panel { display: block; }
+#account-summary { font-size: 12px; color: var(--muted); }
+#account-rows td:nth-child(8) { white-space: normal; min-width: 14em; }
+#account-rows [data-status="completed"], #account-rows [data-status="email_submitted"] { color: #216843; }
+#account-rows [data-status="failed"] { color: #90392f; }
+#account-rows [data-status="waiting"] { color: #8a5a22; }
 #renewal-status { color: var(--muted); font-size: 12px; }
 .choices select,.concurrency input{height:32px;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;font:inherit;font-weight:400}
 #recharge-type{width:132px}#product{width:66px}#billing-state{width:178px}

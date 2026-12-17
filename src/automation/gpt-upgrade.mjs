@@ -841,9 +841,12 @@ async function dispatchKey(client, key, code, keyCode) {
 
 async function typeWithKeyboard(client, text, options = {}) {
   const intervalMilliseconds = Math.max(20, Number(options.intervalMilliseconds) || 35);
+  const describeKey = options.describeKey || keyDescriptor;
   for (const character of String(text || '')) {
-    const descriptor = keyDescriptor(character);
+    const descriptor = describeKey(character);
+    const modifiers = descriptor.modifiers === undefined ? {} : {modifiers:descriptor.modifiers};
     await client.command('Input.dispatchKeyEvent', {
+      ...modifiers,
       type: 'rawKeyDown',
       key: descriptor.key,
       code: descriptor.code,
@@ -851,6 +854,7 @@ async function typeWithKeyboard(client, text, options = {}) {
       nativeVirtualKeyCode: descriptor.keyCode,
     });
     await client.command('Input.dispatchKeyEvent', {
+      ...modifiers,
       type: 'char',
       key: descriptor.key,
       code: descriptor.code,
@@ -860,6 +864,7 @@ async function typeWithKeyboard(client, text, options = {}) {
       nativeVirtualKeyCode: descriptor.keyCode,
     });
     await client.command('Input.dispatchKeyEvent', {
+      ...modifiers,
       type: 'keyUp',
       key: descriptor.key,
       code: descriptor.code,
@@ -869,6 +874,20 @@ async function typeWithKeyboard(client, text, options = {}) {
     // 外部表单对连续输入较敏感，保留按键间隔，避免字符被 Stripe 等页面吞掉。
     await sleep(intervalMilliseconds);
   }
+}
+
+function typeAccountEmail(client, email) {
+  const punctuation = {
+    '.':['Period',190], '@':['Digit2',50,8], '-':['Minus',189], '_':['Minus',189,8],
+    '+':['Equal',187,8], "'":['Quote',222],
+  };
+  // 句点的 ASCII 46 和 Delete 的虚拟键码相同，邮箱输入用标准 Period 键。
+  return typeWithKeyboard(client,email,{describeKey(character) {
+    const entry = punctuation[character];
+    if (!entry) return keyDescriptor(character);
+    const [code,keyCode,modifiers] = entry;
+    return {key:character,code,keyCode,modifiers};
+  }});
 }
 
 async function clearFocusedField(client, currentLength) {
@@ -3165,3 +3184,9 @@ export async function runUpgradeJob({
   }
   return results;
 }
+
+
+// 账号页只共享窗口通信、操作和登录状态读取，不调用充值或续费任务。
+export const accountBrowser = {
+  runWithTaskBudget, connectCdp, getTargets, readAdsPowerLoginState, evaluate, mouseClick, typeAccountEmail, clearFocusedField, dispatchKey,
+};
