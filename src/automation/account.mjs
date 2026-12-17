@@ -2,6 +2,9 @@ import {setTimeout as wait} from 'node:timers/promises';
 import {startAdsPowerProfile} from './adspower.mjs';
 import {loginStateKind} from './login-state.mjs';
 
+// 本机调试端口只能服务一条账号任务，接口返回相同端口时停止后来的任务。
+const inUseAccountPorts = new Set();
+
 // 只复用当前编号下的登录页或首页。其他站点、付款页和已有对话都保持原样。
 export function accountTarget(targets) {
   const candidates = targets.filter(item => {
@@ -15,16 +18,68 @@ export function accountTarget(targets) {
   return candidates[0];
 }
 
-export function accountConfig(input) {
-  const serialNumber = input?.serialNumber;
-  if (typeof serialNumber !== 'string' || !/^[1-9]\d{0,9}$/.test(serialNumber)) throw new Error('编号无效');
+const validSerial = value=>typeof value === 'string' && /^[1-9]\d{0,9}$/.test(value);
+const validEmail = value=>typeof value === 'string' && value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+
+function accountConnection(input) {
   const apiBase = input.apiBase || process.env.ADSPOWER_API_BASE || 'http://127.0.0.1:50325';
   if (typeof apiBase !== 'string' || !/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?\/?$/.test(apiBase)) throw new Error('接口地址无效');
+  return {apiBase:new URL(apiBase).origin,apiKey:input.apiKey || process.env.ADSPOWER_API_KEY || ''};
+}
+
+export function accountConfig(input) {
+  const serialNumber = input?.serialNumber;
+  if (!validSerial(serialNumber)) throw new Error('编号无效');
   const email = input.email;
-  if (email !== undefined && (typeof email !== 'string' || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
-    throw new Error('邮箱格式无效');
+  if (email !== undefined && !validEmail(email)) throw new Error('邮箱格式无效');
+  return {serialNumber,email,...accountConnection(input)};
+}
+
+export async function findAccountRows(serials,{apiBase,apiKey},signal) {
+  const headers = {'Content-Type':'application/json',...(apiKey ? {Authorization:'Bearer ' + apiKey} : {})};
+  const response = await fetch(apiBase + '/api/v2/browser-profile/list',{
+    method:'POST',headers,body:JSON.stringify({profile_no:serials,page:1,limit:serials.length}),signal,redirect:'error',
+  });
+  const {code,data} = await response.json();
+  if (!response.ok || code !== 0 || !Array.isArray(data?.list)) throw new Error('查询编号失败');
+  const requested = new Set(serials);
+  const matches = new Map();
+  for (const profile of data.list) {
+    const serial = String(profile?.profile_no ?? '');
+    if (!requested.has(serial)) continue;
+    // 接口会返回完整环境资料。只投影环境编号和账号邮箱，禁止把其他字段带回页面。
+    const email = typeof profile.username === 'string' ? profile.username.trim() : '';
+    const result = matches.has(serial) ? {lookupError:'找到多个同编号窗口，无法确认邮箱'}
+      : validEmail(email) ? {email} : {lookupError:'该环境的账号字段没有可用邮箱'};
+    matches.set(serial,result);
   }
-  return {serialNumber,email,apiBase:new URL(apiBase).origin,apiKey:input.apiKey || process.env.ADSPOWER_API_KEY || ''};
+  return serials.map(serial=>({serial,...(matches.get(serial) || {lookupError:'未找到对应的 AdsPower 环境'})}));
+}
+
+const isLocalAccountRequest = request => /^application\/json(?:;|$)/i.test(request.headers['content-type'] || '')
+  && (!request.headers.origin || request.headers.origin === 'http://' + request.headers.host);
+
+export async function handleAccountLookup({request,response,parseBody,send}) {
+  response.setHeader('Cache-Control','no-store');
+  if (!isLocalAccountRequest(request)) return send(response,403,{error:'请从本机控制台打开'});
+  let serials, connection;
+  try {
+    const input = await parseBody(request);
+    serials = input.serials;
+    if (!Array.isArray(serials) || !serials.length || serials.length > 100
+        || !serials.every(validSerial) || new Set(serials).size !== serials.length) throw new Error('编号列表无效');
+    connection = accountConnection(input);
+  } catch { return send(response,400,{error:'请检查编号列表和本机接口地址'}); }
+  const controller = new AbortController();
+  response.once('close',()=>controller.abort());
+  // 只等待环境列表接口，不启动浏览器。超时后可修改输入重新查询。
+  const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(15000)]);
+  try {
+    const rows = await findAccountRows(serials,connection,signal);
+    if (!response.destroyed) send(response,200,{rows});
+  } catch {
+    if (!response.destroyed) send(response,502,{error:'无法查询 AdsPower 环境，请检查本地接口地址、密钥和客户端版本'});
+  }
 }
 
 async function activePort({serialNumber,apiBase,apiKey,signal}) {
@@ -70,7 +125,7 @@ export function inspectEntry(leftOnly = false) {
   return points.length === 1 ? {point:points[0]} : {};
 }
 
-// 邮箱测试只读取当前官网弹窗的邮箱输入框和同一表单内的「继续」。
+// 读取官网登录控件，返回识别结果和坐标，避免把页面中的邮箱或验证数据带出。
 export function inspectEmailStep(expected) {
   const home = location.origin === 'https://chatgpt.com' && location.pathname === '/' && !location.hash;
   const login = location.origin === 'https://chatgpt.com' && location.pathname === '/auth/login'
@@ -87,6 +142,22 @@ export function inspectEmailStep(expected) {
     if (x <= 0 || x >= innerWidth || y <= 0 || y >= innerHeight || !node.contains(document.elementFromPoint(x,y))) return null;
     return {x,y};
   };
+  const expectedEmail = expected.toLowerCase();
+  const hasVisibleEmail = ()=> (document.body?.innerText || '').toLowerCase().split(/\s+/).includes(expectedEmail);
+  if (auth && shown(document,'input[type="password"]').length) {
+    const passwordEmailMatches = hasVisibleEmail() || shown(document,'input[type="email"],input[autocomplete="username"]')
+      .some(field=>field.value?.trim().toLowerCase() === expectedEmail);
+    return {next:true,passwordReady:true,passwordEmailMatches};
+  }
+  const headings = shown(document,'h1,h2,[role="heading"]');
+  if (auth && headings.some(node=>/^(check your inbox|请查收邮件|查看收件箱)$/i.test(node.innerText.trim()))) {
+    const tokens = (document.body?.innerText || '').toLowerCase().split(/\s+/);
+    const hasAccount = tokens.includes(expected.toLowerCase());
+    const otherAccount = !hasAccount && tokens.some(token=>/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(token));
+    const choices = shown(document,'button,a,[role="button"]').filter(node=>
+      /^(continue with password|使用密码继续|改用密码继续)$/i.test(node.innerText.trim()));
+    return {next:true,inbox:true,otherAccount,passwordChoice:hasAccount && choices.length === 1 ? point(choices[0]) : null};
+  }
   const dialogs = shown(document,'dialog[open],[role="dialog"],[aria-modal="true"]').filter(dialog=>
     shown(dialog,'h1,h2,[role="heading"]').some(heading=>/^(log in or sign up|登录或注册)$/i.test(heading.innerText.trim())));
   const scope = home ? (dialogs.length === 1 ? dialogs[0] : null) : document;
@@ -95,13 +166,10 @@ export function inspectEmailStep(expected) {
     || (auth && /^\/(?:email-verification|mfa|log-in\/password)(?:\/|$)/.test(location.pathname));
   if (!scope || (!home && !login) || fields.length !== 1) return {next};
   const field = fields[0];
-  const form = field.form || field.closest('form');
-  const buttons = shown(home ? scope : form || scope,'button,[role="button"]').filter(button=>
-    /^(continue|继续)$/i.test((button.innerText || button.getAttribute('aria-label') || '').trim())
-    && (!button.form || button.form === form));
+  const form = field.closest('form');
+  const buttons = shown(form || scope,'button,[role="button"]').filter(button=>/^(continue|继续)$/i.test(button.innerText.trim()));
+  const submit = buttons.length === 1 ? point(buttons[0]) : null;
   const fieldPoint = !field.readOnly ? point(field) : null;
-  const submitPoint = buttons.length === 1 ? point(buttons[0]) : null;
-  const submit = submitPoint && fieldPoint && submitPoint.y > fieldPoint.y ? submitPoint : null;
   const value = field.value;
   const missingDot = expected.length === value.length + 1 && expected.split('').some((character,index)=>
     character === '.' && value === expected.slice(0,index)+expected.slice(index+1));
@@ -112,18 +180,55 @@ export function inspectEmailStep(expected) {
 const navigationInterrupted = error=>/execution context was destroyed|cannot find context|inspected target navigated/i.test(error.message);
 const samePoint = (a,b)=>a && b && Math.hypot(a.x-b.x,a.y-b.y) < 2;
 
-export async function submitAccountEmail(page, {email,signal,report,browser,pause=wait}) {
+async function waitForPasswordEntry(page,{readForm,signal,report,browser,pause,now}) {
+  // 提交邮箱后最多等 30 秒，防止页面未跳转时长时间占用该行。
+  const duration = 30000;
+  const deadline = now() + duration;
+  const timer = new AbortController();
+  const phaseSignal = AbortSignal.any([signal,timer.signal]);
+  let previousPoint, clicked = false;
+  const timeoutMessage = ()=>clicked ? '30 秒内未看到密码输入框，请在窗口中确认' : '30 秒内未确认密码登录入口，请在窗口中处理';
+  async function poll() {
+    while (now() < deadline) {
+      phaseSignal.throwIfAborted();
+      const state = await readForm();
+      phaseSignal.throwIfAborted();
+      if (now() >= deadline) break;
+      if (state.passwordReady) return '';
+      if (state.otherAccount) return '验证页面的邮箱与当前行不一致，已停止';
+      if (state.inbox) report('waiting',clicked ? '已点使用密码继续，等待密码框' : '已进入邮箱验证页，正在定位使用密码继续');
+      if (!clicked && samePoint(previousPoint,state.passwordChoice)) {
+        clicked = true;
+        await browser.mouseClick(page,state.passwordChoice);
+        report('waiting','已点使用密码继续，等待密码框');
+      }
+      previousPoint = state.passwordChoice;
+      const remaining = deadline - now();
+      if (remaining > 0) await pause(Math.min(1000,remaining),undefined,{signal:phaseSignal});
+    }
+    return timeoutMessage();
+  }
+  try {
+    // 页面调试命令无响应时也到期结束，结束时只关闭当前行的调试连接。
+    return await Promise.race([poll(),wait(duration,undefined,{signal:phaseSignal}).then(timeoutMessage)]);
+  } finally { timer.abort(); }
+}
+
+export async function submitAccountEmail(page, {email,signal,report,browser,pause=wait,now=Date.now}) {
   const read = expression=>browser.evaluate(page,expression).catch(error=>{
     if (navigationInterrupted(error)) return {};
     throw error;
   });
   const readForm = ()=>read(`(${inspectEmailStep.toString()})(${JSON.stringify(email)})`);
-  let entryClicked = false, previous, typed = false, repaired = false, submitted = false;
+  const awaitPassword = ()=>waitForPasswordEntry(page,{readForm,signal,report,browser,pause,now});
+  let entryClicked = false, previous, typed = false, repaired = false;
   for (;;) {
     signal.throwIfAborted();
     const state = await readForm();
-    if (state.next) return submitted ? '' : '窗口已在邮箱提交后的页面，请核对当前进度';
-    if (!submitted && state.field) {
+    if (state.passwordReady) return state.passwordEmailMatches ? '' : '无法确认密码页的邮箱与当前行一致，请核对窗口';
+    if (state.inbox) return awaitPassword();
+    if (state.next) return '窗口已在邮箱提交后的页面，请核对当前进度';
+    if (state.field) {
       if (typed && !state.matched && (!state.missingDot || repaired)) return '邮箱输入不完整，未点击继续';
       if (!state.empty && !state.matched && !state.missingDot) return '邮箱框已有不同内容，未点击继续';
       const canType = (!typed && state.empty) || (state.missingDot && !repaired);
@@ -147,11 +252,11 @@ export async function submitAccountEmail(page, {email,signal,report,browser,paus
       }
       if (state.matched && samePoint(previous?.submit,state.submit) && previous.matched) {
         await browser.mouseClick(page,state.submit);
-        submitted = true;
-        report('waiting','已点继续，等待下一页面');
+        report('waiting','已提交邮箱，等待下一页面');
+        return awaitPassword();
       }
       previous = state;
-    } else if (!submitted && !entryClicked) {
+    } else if (!entryClicked) {
       const {point} = await read(`(${inspectEntry.toString()})(true)`);
       if (samePoint(previous?.entry,point)) {
         await browser.mouseClick(page,point);
@@ -203,10 +308,29 @@ export async function monitorAccount(page, {signal, report, browser, pause=wait}
   }
 }
 
+export async function waitForAccountClose(options, originalPort, report, pause=wait) {
+  const {signal} = options;
+  for (;;) {
+    signal.throwIfAborted();
+    let port;
+    try { port = await activePort(options); }
+    catch {
+      signal.throwIfAborted();
+      report('manual','暂时无法查询窗口状态，正在重试');
+    }
+    signal.throwIfAborted();
+    // 关闭标签或查询失败不能当作完成，只有该编号确认非运行中才完成。
+    if (port === null) return '';
+    if (port !== undefined && port !== originalPort) return '该编号已切换窗口，未确认原窗口关闭';
+    if (port === originalPort) report('manual','请手动登录，完成后关闭该浏览器窗口');
+    await pause(3000,undefined,{signal});
+  }
+}
+
 export async function openAccount(config, browser, report, signal) {
   let failure = '无法查询窗口，请检查本机指纹浏览器及接口密钥';
   const options = {...config,signal};
-  let page;
+  let page, occupiedPort;
   try {
     let port = await activePort(options);
     if (!port) {
@@ -215,6 +339,10 @@ export async function openAccount(config, browser, report, signal) {
       port = await activePort(options);
       if (!port || port !== started.debugPort) return '启动窗口与编号不一致，已停止';
     }
+    signal.throwIfAborted();
+    if (inUseAccountPorts.has(port)) return '调试端口已被其他账号任务占用，已停止';
+    inUseAccountPorts.add(port);
+    occupiedPort = port;
     failure = '连接对应窗口失败，请确认窗口仍打开';
     let target = accountTarget(await browser.getTargets(port));
     if (!target) {
@@ -226,21 +354,32 @@ export async function openAccount(config, browser, report, signal) {
     const ws = new URL(target.webSocketDebuggerUrl);
     if (ws.origin !== 'ws://127.0.0.1:' + port || ws.pathname !== '/devtools/page/' + target.id) return '调试标签与窗口不匹配，已停止';
     page = await browser.connectCdp(ws.href);
+    if (await activePort(options) !== port) return '窗口已变更，请重新核对';
     await page.command('Page.bringToFront');
     failure = '登录页连接已断开，请重新打开核对';
     const reason = config.email
       ? await submitAccountEmail(page,{email:config.email,signal,report,browser})
       : await monitorAccount(page,{signal,report,browser});
     if (reason) return reason;
+    if (config.email) {
+      signal.throwIfAborted();
+      report('manual','请手动登录，完成后关闭该浏览器窗口');
+      page.close();
+      page = undefined;
+      return await waitForAccountClose(options,port,report);
+    }
     if (await activePort(options) !== port) return '窗口已变更，请重新核对';
     return '';
   } catch { return failure; }
-  finally { page?.close(); } // 只断开调试连接，保留用户正在登录的窗口。
+  finally {
+    // 只断开本任务的调试连接，保留用户正在登录的窗口。
+    try { page?.close(); }
+    finally { if (occupiedPort) inUseAccountPorts.delete(occupiedPort); }
+  }
 }
 
 export async function handleAccount({request,response,parseBody,send,busyProfiles,browser}) {
-  if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] || '')
-    || request.headers.origin && request.headers.origin !== 'http://' + request.headers.host) {
+  if (!isLocalAccountRequest(request)) {
     return send(response,403,{error:'请从本机控制台打开'});
   }
   let config;
@@ -253,11 +392,12 @@ export async function handleAccount({request,response,parseBody,send,busyProfile
   busyProfiles.add(key);
   const controller = new AbortController();
   response.once('close',()=>controller.abort());
-  // 启动和人工登录共用整行十分钟，超时释放编号，绝不把等待中的窗口判为已登录。
+  // 启动和人工处理共用整行十分钟，超时释放编号。
   const budget = 600000;
   const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(budget)]);
-  let last;
+  let last, waitingForClose = false;
   const report = (status,message) => {
+    if (status === 'manual') waitingForClose = true;
     if (!response.destroyed && last !== message) response.write(JSON.stringify({status,message}) + '\n');
     last = message;
   };
@@ -265,8 +405,11 @@ export async function handleAccount({request,response,parseBody,send,busyProfile
     response.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-store'});
     report('opening','正在定位窗口');
     const reason = await browser.runWithTaskBudget(()=>openAccount(config,browser,report,signal),()=>!signal.aborted,Date.now()+budget,signal);
-    if (signal.aborted) report('failed',config.email ? '十分钟内未确认进入下一页面，已停止等待' : '十分钟内未确认登录，已停止等待');
-    else if (!reason && config.email) report('email_submitted','已点击继续并确认进入下一步');
+    if (signal.aborted) {
+      const pending = waitingForClose ? '未检测到窗口关闭' : config.email ? '未打开密码输入页' : '未确认登录';
+      report('failed',`十分钟内${pending}，已停止等待`);
+    }
+    else if (!reason && config.email) report('completed','已检测到该浏览器窗口关闭');
     else report(reason ? 'failed' : 'completed',reason || '首页已连续三次确认登录');
   } finally {
     busyProfiles.delete(key);

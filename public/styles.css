@@ -44,10 +44,12 @@
 .shell:has(#task-mode-renewal:checked) #renewal-panel { display: block; }
 .shell:has(#task-mode-account:checked) #account-panel { display: block; }
 #account-summary { font-size: 12px; color: var(--muted); }
+.account-paste { display: block; max-width: 380px; margin-top: 12px; font-size: 12px; font-weight: 600; }
+.account-paste textarea { display: block; width: 100%; margin-top: 5px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; font: inherit; resize: vertical; }
 #account-rows td:nth-child(8) { white-space: normal; min-width: 14em; }
-#account-rows [data-status="completed"], #account-rows [data-status="email_submitted"] { color: #216843; }
-#account-rows [data-status="failed"] { color: #90392f; }
-#account-rows [data-status="waiting"] { color: #8a5a22; }
+#account-rows [data-status="completed"] { color: #216843; }
+#account-rows [data-status="failed"], #account-rows [data-status="unavailable"] { color: #90392f; }
+#account-rows [data-status="waiting"], #account-rows [data-status="manual"] { color: #8a5a22; }
 #renewal-status { color: var(--muted); font-size: 12px; }
 .choices select,.concurrency input{height:32px;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;font:inherit;font-weight:400}
 #recharge-type{width:132px}#product{width:66px}#billing-state{width:178px}

@@ -1,12 +1,46 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {buildAccountTemplate,readAccountFile,checkWindow} from '../public/account.js';
-import {accountConfig,accountTarget,monitorAccount,openAccount,handleAccount,submitAccountEmail} from '../src/automation/account.mjs';
+import {buildAccountTemplate,readAccountFile,submitWindowEmail,parseAccountIds} from '../public/account.js';
+import {accountConfig,accountTarget,monitorAccount,openAccount,handleAccount,submitAccountEmail,waitForAccountClose,findAccountRows} from '../src/automation/account.mjs';
 import {accountBrowser} from '../src/automation/gpt-upgrade.mjs';
 
 const header = 'adsid,邮箱,gpt密码,gpt2fa,快速接码';
 const csvFile = text=>new File([text],'账号.csv');
+
+test('粘贴 Excel 单列编号，保留断号和顺序，拒绝重复和非数字行',()=>{
+  assert.deepEqual(parseAccountIds('adsid\r\n16012\r\n\r\n15318\r\n  27001 \r\n'),['16012','15318','27001']);
+  assert.throws(()=>parseAccountIds('3\n3'),/第 2 行.*重复/);
+  assert.throws(()=>parseAccountIds('15000-15003'),/单个数字编号/);
+  assert.throws(()=>parseAccountIds('15000\tother'),/单个数字编号/);
+  assert.throws(()=>parseAccountIds(Array.from({length:101},(_,i)=>i+1).join('\n')),/100 个编号/);
+});
+
+test('按编号批量查询，仅带回匹配行邮箱并保持粘贴顺序',async t=>{
+  const serials=['31','18','22','90','17'];
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    assert.equal(url,'http://127.0.0.1:50325/api/v2/browser-profile/list');
+    assert.equal(options.redirect,'error');
+    assert.deepEqual(JSON.parse(options.body),{profile_no:serials,page:1,limit:5});
+    return Response.json({code:0,data:{list:[
+      {profile_no:'18',username:'second@example.invalid',password:'private-example',fakey:'private-example'},
+      {profile_no:31,username:' first@example.invalid '},
+      {profile_no:'999',username:'unrequested@example.invalid'},
+      {profile_no:'22',username:'nonemail'},
+      {profile_no:'17',username:'fourth@example.invalid'},
+      {profile_no:'17',username:'duplicated@example.invalid'},
+    ]}});
+  });
+  const list=await findAccountRows(serials,{apiBase:'http://127.0.0.1:50325'},new AbortController().signal);
+  assert.deepEqual(list.map(row=>row.serial),serials);
+  assert.deepEqual(list.slice(0,2),[
+    {serial:'31',email:'first@example.invalid'},
+    {serial:'18',email:'second@example.invalid'},
+  ]);
+  assert.match(list[2].lookupError,/没有可用邮箱/);
+  assert.match(list[3].lookupError,/未找到/);
+  assert.match(list[4].lookupError,/多个同编号/);
+});
 
 test('账号文件保留非连续编号和原行序，密码、双重验证和接码只保留填写状态',async()=>{
   const file = csvFile('\uFEFF' + header + '\r\n13,a@example.invalid,"示例,值",,示例\r\n8,b@example.invalid,,示例,');
@@ -89,10 +123,38 @@ test('使用编号查询到的端口，禁止连接另一个窗口',async t=>{
   assert.equal(connected,false);
 });
 
-test('单行测试点击左下角登录，邮箱漏点时重填一次，确认匹配才提交',async()=>{
-  const entry={x:50,y:700}, field={x:400,y:490}, submit={x:400,y:560};
+test('并行打开不同编号时拒绝共用调试端口，结束后可再次使用该端口',async t=>{
+  t.mock.method(globalThis,'fetch',async()=>Response.json({code:0,data:{status:'Active',debug_port:'12345'}}));
+  const pending = Promise.withResolvers();
+  const taken = Promise.withResolvers();
+  let connections=0;
+  const browser = {
+    async getTargets() {
+      taken.resolve();
+      await pending.promise;
+      return [{id:'own',type:'page',url:'https://chatgpt.com/',webSocketDebuggerUrl:'ws://127.0.0.1:12345/devtools/page/own'}];
+    },
+    async connectCdp(){
+      connections++;
+      throw new Error('测试在连接时结束');
+    },
+  };
+  const signal=new AbortController().signal;
+  const run=serialNumber=>openAccount(accountConfig({serialNumber}),browser,()=>{},signal);
+  const first=run('1');
+  await taken.promise;
+  assert.match(await run('2'),/调试端口已被其他账号任务占用/);
+  assert.equal(connections,0);
+  pending.resolve();
+  await first;
+  await run('2');
+  assert.equal(connections,2);
+});
+
+test('邮箱匹配才提交，每秒检查跳转，密码选项出现后只点一次并停在密码框',async()=>{
+  const entry={x:50,y:700}, field={x:400,y:490}, submit={x:400,y:560}, passwordChoice={x:400,y:680};
   const email='one@example.invalid', actions=[];
-  let attempts=0;
+  let attempts=0, elapsed=0, emailSubmittedAt=0, passwordClickedAt=0;
   let phase='home', focused=false, value='';
   const browser = {
     async evaluate(_,expression) {
@@ -101,14 +163,16 @@ test('单行测试点击左下角登录，邮箱漏点时重填一次，确认�
         return {point:entry};
       }
       if (phase === 'home' || phase === 'transition') return {};
-      if (phase === 'next') return {next:true};
+      if (phase === 'inbox') return {next:true,inbox:true,passwordChoice};
+      if (phase === 'password') return {next:true,passwordReady:true};
       return {field,submit,focused,empty:!value,matched:value===email,missingDot:value==='one@exampleinvalid'};
     },
     async mouseClick(_,point) {
       actions.push(point);
       if (point === entry) phase='form';
       if (point === field) focused=true;
-      if (point === submit) { assert.equal(value,email); phase='transition'; }
+      if (point === submit) { assert.equal(value,email); phase='transition'; emailSubmittedAt=elapsed; }
+      if (point === passwordChoice) { assert.equal(phase,'inbox'); passwordClickedAt=elapsed; }
     },
     async typeAccountEmail(_,typed) {
       assert.equal(focused,true);
@@ -119,12 +183,59 @@ test('单行测试点击左下角登录，邮箱漏点时重填一次，确认�
     async dispatchKey(_,key) { assert.equal(key,'Tab'); focused=false; },
   };
   const signal = AbortSignal.timeout(3000);
-  let waits=0;
-  assert.equal(await submitAccountEmail({}, {email,signal,browser,report(){},pause:async()=>{
-    assert.ok(++waits < 15);
-    if (phase === 'transition') phase='next';
+  assert.equal(await submitAccountEmail({}, {email,signal,browser,report(){},now:()=>elapsed,pause:async(ms)=>{
+    assert.equal(ms,1000);
+    elapsed+=ms;
+    assert.ok(elapsed < 20000);
+    if (phase === 'transition' && elapsed-emailSubmittedAt >= 5000) phase='inbox';
+    if (passwordClickedAt && elapsed-passwordClickedAt >= 2000) phase='password';
   }}),'');
-  assert.deepEqual(actions,[entry,field,'输入邮箱',field,'清空邮箱','输入邮箱',submit]);
+  assert.equal(passwordClickedAt-emailSubmittedAt,6000);
+  assert.deepEqual(actions,[entry,field,'输入邮箱',field,'清空邮箱','输入邮箱',submit,passwordChoice]);
+});
+
+test('已有邮箱验证页可继续，等满 30 秒仍无密码选项就停止',async()=>{
+  let elapsed=0, clicks=0;
+  const result=await submitAccountEmail({}, {
+    email:'one@example.invalid',signal:new AbortController().signal,report(){},now:()=>elapsed,
+    browser:{
+      async evaluate(){return {next:true,inbox:true};},
+      async mouseClick(){clicks++;},
+    },
+    pause:async ms=>{assert.equal(ms,1000); elapsed+=ms;},
+  });
+  assert.match(result,/30 秒内/);
+  assert.equal(elapsed,30000);
+  assert.equal(clicks,0);
+});
+
+test('已有密码页只有在邮箱匹配时才能开始等待窗口关闭',async()=>{
+  const check=passwordEmailMatches=>submitAccountEmail({}, {
+    email:'one@example.invalid',signal:new AbortController().signal,report(){},
+    browser:{async evaluate(){return {next:true,passwordReady:true,passwordEmailMatches};}},
+  });
+  assert.equal(await check(true),'');
+  assert.match(await check(false),/无法确认密码页的邮箱/);
+});
+
+test('只按当前编号的非运行状态完成，接口失败和窗口更换都不会算作完成',async t=>{
+  const responses = [
+    {code:0,data:{status:'Active',debug_port:'23456'}},
+    {code:-1},
+    {code:0,data:{status:'Inactive'}},
+    {code:0,data:{status:'Active',debug_port:'23457'}},
+  ];
+  t.mock.method(globalThis,'fetch',async url=>{
+    assert.match(url,/\/active\?serial_number=77$/);
+    return Response.json(responses.shift());
+  });
+  const states=[];
+  const options={...accountConfig({serialNumber:'77'}),signal:new AbortController().signal};
+  const check=()=>waitForAccountClose(options,'23456',(...args)=>states.push(args),async ms=>assert.equal(ms,3000));
+  assert.equal(await check(),'');
+  assert.deepEqual(states.map(([status])=>status),['manual','manual']);
+  assert.match(states[1][1],/正在重试/);
+  assert.match(await check(),/已切换窗口/);
 });
 
 test('邮箱句点走 Period 虚拟键，仍逐字符输入原文',async()=>{
@@ -139,15 +250,16 @@ test('邮箱句点走 Period 虚拟键，仍逐字符输入原文',async()=>{
   assert.ok(period.every(event=>event.code==='Period' && event.windowsVirtualKeyCode===190));
 });
 
-test('账号页传输仅使用编号和本机设置，中途断流不会误报成功',async t=>{
+test('邮箱提交仅传当前行编号和邮箱及本机设置，中途断流不会误报成功',async t=>{
   const messages=[];
   t.mock.method(globalThis,'fetch',async(url,options)=>{
     assert.equal(url,'/api/accounts/open');
-    assert.deepEqual(Object.keys(JSON.parse(options.body)),['serialNumber','apiBase']);
-    return new Response('{"status":"waiting","message":"等待"}\n');
+    assert.deepEqual(JSON.parse(options.body),{serialNumber:'77',apiBase:'http://localhost',email:'one@example.invalid'});
+    return new Response('{"status":"waiting","message":"等待"}\n{"status":"manual","message":"等待关闭"}\n');
   });
-  await assert.rejects(checkWindow('77',{apiBase:'http://localhost',extra:'ignore'},new AbortController().signal,s=>messages.push(s)),/中断/);
-  assert.deepEqual(messages,['waiting']);
+  await assert.rejects(submitWindowEmail({serial:'77',email:'one@example.invalid',hasPassword:true},
+    {apiBase:'http://localhost',extra:'ignore'},new AbortController().signal,s=>messages.push(s)),/中断/);
+  assert.deepEqual(messages,['waiting','manual']);
 });
 
 test('账号核对与充值续费按编号互斥，断开后释放当前行且不操作其他窗口',async()=>{

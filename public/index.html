@@ -83,20 +83,24 @@
       <div class="choices">
         <label class="file-control">账号文件<input id="account-file" type="file" accept=".xlsx,.csv"></label>
         <button id="account-template" type="button" class="secondary">下载账号模板</button>
+        <label class="concurrency" for="account-concurrency">并发数<input id="account-concurrency" type="number" min="1" max="10" step="1" value="1"></label>
       </div>
       <p id="account-filename" class="file-name" role="status">尚未选择文件</p>
-      <p class="dialog-note">每行填写一个 adsid 和邮箱，编号可以不连续。密码、双重验证和快速接码仅显示填写状态。</p>
-      <p class="dialog-note">使用设置中的指纹浏览器（AdsPower）。按顺序打开窗口，请在对应窗口完成登录和验证。每行最多等待 10 分钟，停止等待会保留窗口。</p>
+      <label class="account-paste">或从 Excel 粘贴 adsid
+        <textarea id="account-ids" rows="4" spellcheck="false" placeholder="每行一个编号"></textarea>
+      </label>
+      <p class="dialog-note">粘贴后自动从 AdsPower 查找邮箱。文件导入时，密码、双重验证和快速接码仅显示填写状态。</p>
+      <p class="dialog-note">打开密码输入页后，请手动登录并关闭对应浏览器窗口。检测到窗口关闭后标记完成，每行最多等待 10 分钟。</p>
       <div id="account-error" role="alert" class="validation" hidden></div>
       <div class="main-actions">
-        <button id="account-run" type="button" disabled>依次打开并核对</button>
+        <button id="account-run" type="button" disabled>执行</button>
         <button id="account-stop" type="button" class="secondary" disabled>停止等待</button>
         <span id="account-summary" role="status"></span>
       </div>
       <div class="table-wrap">
         <table aria-label="账号登录列表">
-          <thead><tr><th>行号</th><th>adsid</th><th>邮箱</th><th>gpt密码</th><th>gpt2fa</th><th>快速接码</th><th>登录状态</th><th>详情</th><th>操作</th></tr></thead>
-          <tbody id="account-rows"><tr><td colspan="9">请选择 Excel 或 CSV 账号文件。</td></tr></tbody>
+          <thead><tr><th>行号</th><th>adsid</th><th>邮箱</th><th>gpt密码</th><th>gpt2fa</th><th>快速接码</th><th>执行状态</th><th>详情</th><th>操作</th></tr></thead>
+          <tbody id="account-rows"><tr><td colspan="9">粘贴 adsid，或上传账号文件。</td></tr></tbody>
         </table>
       </div>
     </section>

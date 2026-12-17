@@ -3,6 +3,20 @@ import {EXCEL_MIME} from './task-excel.js';
 
 const columns = ['adsid', '邮箱', 'gpt密码', 'gpt2fa', '快速接码'];
 
+export function parseAccountIds(text) {
+  const lines = text.split(/\r\n?|\n/).map((value,index)=>({value:value.trim(),line:index+1})).filter(({value})=>value);
+  if (/^adsid$/i.test(lines[0]?.value || '')) lines.shift();
+  const ids = new Set();
+  for (const {value,line} of lines) {
+    if (!/^[1-9]\d{0,9}$/.test(value)) throw new Error(`第 ${line} 行的 adsid 必须是单个数字编号`);
+    if (ids.has(value)) throw new Error(`第 ${line} 行的 adsid 重复`);
+    ids.add(value);
+    if (ids.size > 100) throw new Error('一次最多查询 100 个编号');
+  }
+  if (!ids.size) throw new Error('请粘贴至少一个 adsid');
+  return [...ids];
+}
+
 async function readAccountSheets(file, ExcelJS) {
   if (/\.csv$/i.test(file.name)) {
     const text = (await file.text()).replace(/^\uFEFF/,'');
@@ -59,7 +73,7 @@ export async function buildAccountTemplate(ExcelJS = globalThis.ExcelJS) {
   return workbook.xlsx.writeBuffer();
 }
 
-export async function checkWindow(serialNumber,settings,signal,update,email) {
+export async function submitWindowEmail({serial:serialNumber,email},settings,signal,update) {
   const {apiBase,apiKey} = settings;
   const response = await fetch('/api/accounts/open',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({serialNumber,apiBase,apiKey,email}),signal});
@@ -74,7 +88,7 @@ export async function checkWindow(serialNumber,settings,signal,update,email) {
     for (const line of lines) {
       const {status,message} = JSON.parse(line);
       update(status,message);
-      if (status === 'completed' || status === 'email_submitted' || status === 'failed') return status !== 'failed';
+      if (status === 'completed' || status === 'failed') return status === 'completed';
     }
   }
   throw new Error('连接已中断');
@@ -82,19 +96,21 @@ export async function checkWindow(serialNumber,settings,signal,update,email) {
 
 function setupAccounts() {
   const get = id=>document.getElementById('account-' + id);
-  const labels = {pending:'待核对',opening:'打开中',waiting:'等待确认',failed:'未通过',completed:'已登录',email_submitted:'邮箱已提交',stopped:'已停止'};
-  let rows = [], controller, importing = false;
+  const labels = {pending:'待执行',opening:'打开中',waiting:'等待确认',manual:'等待手动关闭',failed:'未通过',
+    completed:'已完成',stopped:'已停止',unavailable:'无法执行'};
+  const isComplete = row=>row.status === 'completed';
+  const canRun = row=>Boolean(row.email) && !isComplete(row);
+  let rows = [], controller, importing = false, lookupTimer, lookup;
   function refresh() {
-    const done = rows.filter(row=>row.status === 'completed').length;
-    get('summary').textContent = '已登录 ' + done + ' / ' + rows.length;
-    const busy = importing || Boolean(controller);
+    const done = rows.filter(isComplete).length;
+    get('summary').textContent = '已完成 ' + done + ' / ' + rows.length;
+    const busy = importing || Boolean(controller) || Boolean(lookup);
     get('file').disabled = busy;
-    for (const row of rows) {
-      row.button.disabled = busy;
-      row.testButton.disabled = busy || ['completed','email_submitted'].includes(row.status);
-    }
+    get('ids').disabled = importing || Boolean(controller);
+    get('concurrency').disabled = busy;
+    for (const row of rows) row.button.disabled = busy || !canRun(row);
     get('stop').disabled = !controller;
-    get('run').disabled = busy || done === rows.length;
+    get('run').disabled = busy || !rows.some(canRun);
   }
   function showError(message) {
     get('error').textContent = message;
@@ -104,56 +120,63 @@ function setupAccounts() {
     const body = get('rows');
     body.replaceChildren();
     body.closest('.table-wrap').classList.toggle('scrollable',accounts.length>10);
-    rows = accounts.map(({serial,email,hasPassword,hasTwoFactor,hasQuickCode},index)=>{
+    rows = accounts.map(({serial,email,hasPassword,hasTwoFactor,hasQuickCode,lookupError},index)=>{
       const tr = body.insertRow();
       tr.insertCell().textContent = index+1;
       tr.insertCell().textContent = serial;
       const emailCell = tr.insertCell();
-      emailCell.textContent = email;
-      emailCell.title = email;
+      emailCell.textContent = email || '—';
+      if (email) emailCell.title = email;
       for (const provided of [hasPassword,hasTwoFactor,hasQuickCode]) {
-        tr.insertCell().textContent = provided ? '已填写' : '未填写';
+        tr.insertCell().textContent = provided === undefined ? '—' : provided ? '已填写' : '未填写';
       }
       const state = tr.insertCell(), detail = tr.insertCell();
       const button = document.createElement('button');
+      button.type = 'button';
       button.className = 'secondary';
-      button.textContent = '打开并核对';
-      const testButton = document.createElement('button');
-      testButton.className = 'secondary';
-      testButton.textContent = '测试邮箱提交';
-      tr.insertCell().append(button,' ',testButton);
-      const row = {serial,email,button,testButton,update(status,message) {
+      button.textContent = '单行执行';
+      tr.insertCell().append(button);
+      const row = {serial,email,button,update(status,message) {
         row.status = state.dataset.status = status;
         state.textContent = labels[status];
         detail.textContent = message;
       }};
-      row.update('pending','—');
+      row.update(lookupError ? 'unavailable' : 'pending',lookupError || '—');
       button.onclick = ()=>run([row]);
-      testButton.onclick = ()=>run([row],row.email);
       return row;
     });
   }
-  async function run(queue,email) {
-    if (controller || importing) return;
+  function readSettings() {
+    return JSON.parse(localStorage.getItem('gpt-upgrade-settings') || '{}');
+  }
+  async function run(queue, concurrency=1) {
+    if (controller || importing || lookup) return;
+    let settings;
+    try { settings = readSettings(); }
+    catch { showError('无法读取指纹浏览器设置，请重新保存设置'); return; }
+    get('error').hidden = true;
+    // 领取任务前固定每行的编号、邮箱和状态回调，完成顺序不会改变原行的绑定。
+    const pending = queue.filter(canRun).map(({serial,email,update})=>({serial,email,update}));
     controller = new AbortController();
     const {signal} = controller;
     refresh();
-    try {
-      for (const row of queue) {
-        if (signal.aborted) break;
+    let nextIndex = 0;
+    async function work() {
+      // 同步领取下标，从任一空位补下一行，停止后不会再打开新窗口。
+      while (!signal.aborted && nextIndex < pending.length) {
+        const row = pending[nextIndex++];
         row.update('opening','正在打开窗口');
         try {
-          const settings = JSON.parse(localStorage.getItem('gpt-upgrade-settings') || '{}');
-          // 仅当前窗口确认成功后才切换下一个编号，异常或手动停止都保留余下的队列。
-          if (!await checkWindow(row.serial,settings,signal,row.update,email)) break;
+          await submitWindowEmail(row,settings,signal,row.update);
         } catch {
           if (signal.aborted) row.update('stopped','已停止等待');
           else row.update('failed','连接中断，请核对本机服务和设置');
-          break;
         }
         refresh();
       }
-    } finally { controller = null; refresh(); }
+    }
+    try { await Promise.all(Array.from({length:Math.min(concurrency,pending.length)},work)); }
+    finally { controller = null; refresh(); }
   }
   get('template').onclick = async ()=>{
     const button = get('template');
@@ -178,11 +201,63 @@ function setupAccounts() {
     refresh();
     try {
       load(await readAccountFile(file));
+      get('ids').value = '';
       get('filename').textContent = file.name;
     } catch (error) { showError(error.message || '读取账号文件失败'); }
     finally { importing = false; refresh(); }
   };
-  get('run').onclick = ()=>run(rows.filter(row=>row.status !== 'completed'));
+  get('ids').oninput = ()=>{
+    clearTimeout(lookupTimer);
+    lookup?.abort();
+    lookup = undefined;
+    get('error').hidden = true;
+    get('filename').textContent = '尚未选择文件';
+    load([]);
+    const value = get('ids').value;
+    let serials;
+    if (value.trim()) {
+      try { serials = parseAccountIds(value); }
+      catch (error) { showError(error.message); }
+    }
+    if (!serials) { refresh(); return; }
+    const request = new AbortController();
+    lookup = request;
+    get('filename').textContent = '正在按编号查询 AdsPower 环境…';
+    refresh();
+    // 连续编辑时只处理最后一次粘贴的列表，避免迟到响应覆盖新结果。
+    lookupTimer = setTimeout(async ()=>{
+      try {
+        const {apiBase,apiKey} = readSettings();
+        const response = await fetch('/api/accounts/lookup',{
+          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serials,apiBase,apiKey}),signal:request.signal,
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '查询编号失败');
+        if (lookup !== request) return;
+        load(result.rows);
+        const matched = result.rows.filter(row=>row.email).length;
+        get('filename').textContent = `AdsPower 已匹配 ${matched} / ${serials.length} 个邮箱`;
+      } catch (error) {
+        if (lookup === request) {
+          get('filename').textContent = 'AdsPower 环境查询未完成';
+          showError(error.message || '查询编号失败');
+        }
+      } finally {
+        if (lookup === request) {
+          lookup = undefined;
+          refresh();
+        }
+      }
+    },350);
+  };
+  get('run').onclick = ()=>{
+    const concurrency = get('concurrency').valueAsNumber;
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 10) {
+      showError('并发数请输入 1 到 10 之间的整数');
+      return;
+    }
+    return run(rows,concurrency);
+  };
   get('stop').onclick = ()=>controller?.abort();
 }
 
