@@ -334,11 +334,24 @@ export async function openAccount(config, browser, report, signal) {
   try {
     let port = await activePort(options);
     if (!port) {
-      failure = '无法打开对应编号，请核对浏览器编号和窗口状态';
+      failure = '浏览器启动请求失败';
       // 账号任务保留环境自带的检测页，地址和端口由客户端按当前环境生成。
-      const started = await startAdsPowerProfile({...options, openDetectionTab:true});
-      port = await activePort(options);
-      if (!port || port !== started.debugPort) return '启动窗口与编号不一致，已停止';
+      let started;
+      try {
+        started = await startAdsPowerProfile({...options, openDetectionTab:true});
+      } catch (error) {
+        signal.throwIfAborted();
+        // 启动响应可能丢失。只按原编号复查，不重新发起启动，后续仍需再次核对端口。
+        port = await activePort(options).catch(()=>null);
+        if (!port) return error.startReason || failure;
+        report('opening','启动响应异常，已按原编号找到运行中的窗口，正在核对');
+      }
+      if (started) {
+        failure = '已收到启动响应，但无法复查窗口状态';
+        port = await activePort(options);
+        if (!port) return '已收到启动响应，但客户端显示窗口未运行';
+        if (port !== started.debugPort) return '启动窗口与编号不一致，已停止';
+      }
     }
     signal.throwIfAborted();
     if (inUseAccountPorts.has(port)) return '调试端口已被其他账号任务占用，已停止';
