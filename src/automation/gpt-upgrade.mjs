@@ -2170,16 +2170,30 @@ async function captureAccountBillingProof(page, { email, debugPort }, onStep = (
     await setBillingBrowserZoom(homePage, waitForValue, process.platform, onStep);
     let stableLayout = '';
     let lastReason = '';
+    let clippedLayout = '';
+    let reduced = false;
     // 网络慢时邮箱值可能晚于标题；只用整行剩余时间等待，未入镜或超时不能保存缺邮箱的截图。
     await waitForValue(async () => {
       await dismissBillingPopup();
       const state = await readBillingPanelState(homePage);
       const zoom = await readBillingBrowserZoom(homePage);
+      const percent = Math.round(zoom * 100);
+      const acceptedZoom = [75, 70, 67].includes(percent);
+      // 先排除加载和布局变化，连续两次放不下才降一档。只调整截图，不重开页面或重跑付款。
+      const clipped = percent === 75 && !reduced && state.ready && state.emailLoaded
+        && (!state.planVisible || !state.emailVisible);
+      if (clipped && clippedLayout && clippedLayout === state.layout) {
+        reduced = true;
+        stableLayout = '';
+        await setBillingBrowserZoom(homePage, waitForValue, process.platform, onStep, true);
+        return false;
+      }
+      clippedLayout = clipped ? state.layout : '';
       // 仅报告变化的等待原因，便于异地定位卡点，不记录邮箱、地址和页面正文。
-      if (!state.screenshotReady || Math.abs(zoom - 0.75) >= 0.005 || !Number.isFinite(zoom)) {
+      if (!state.screenshotReady || !acceptedZoom) {
         stableLayout = '';
         const reason = !Number.isFinite(zoom) ? '浏览器未返回缩放比例'
-          : Math.abs(zoom - 0.75) >= 0.005 ? `当前缩放为 ${Math.round(zoom * 100)}%，等待恢复到 75%`
+          : !acceptedZoom ? `当前缩放为 ${percent}%，等待账单页缩放恢复`
           : !state.ready ? '账单内容尚未加载完成'
           : !state.emailLoaded ? '账单邮箱尚未加载'
           : !state.emailVisible ? '账单邮箱被遮挡或未完整入镜'
@@ -2188,10 +2202,11 @@ async function captureAccountBillingProof(page, { email, debugPort }, onStep = (
         lastReason = reason;
         return false;
       }
-      if (stableLayout === state.layout) return true;
-      stableLayout = state.layout;
+      const layout = `${percent}:${state.layout}`;
+      if (stableLayout === layout) return true;
+      stableLayout = layout;
       return false;
-    }, Boolean, ROW_TIMEOUT_MILLISECONDS, '75% 缩放后，Billing email 邮箱内容或套餐尚未完整显示');
+    }, Boolean, ROW_TIMEOUT_MILLISECONDS, '缩放后账单邮箱或套餐尚未完整显示');
     onStep('套餐与账单邮箱已完整入镜，正在保存截图');
     const screenshotUrl = await saveViewportScreenshot(homePage, email);
     onStep('账单截图已保存');

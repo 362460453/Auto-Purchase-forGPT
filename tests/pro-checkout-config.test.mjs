@@ -4,6 +4,8 @@ import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {waitForSubscriptionPayment} from '../src/automation/payment-wait.mjs';
+import {completePostPurchase} from '../src/automation/post-purchase.mjs';
+import {setBillingBrowserZoom, readBillingBrowserZoom} from '../src/automation/billing-proof.mjs';
 import * as plans from '../src/automation/pro-plans.mjs';
 
 const amounts = ['100', '200', '500'];
@@ -52,14 +54,29 @@ function entryFixture(){
 const source=(await readFile(new URL('../src/automation/gpt-upgrade.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'').replace(/^export /gm,'');
 
 async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), ignoreSelection=false,
-  savedAddress=false, pricingSelection=false, quoteDelay=4000, enableDelay=0}={}) {
+  savedAddress=false, pricingSelection=false, quoteDelay=4000, enableDelay=0, screenshotZoom}={}) {
   let clock=0, phase='home', enteredAt, addressAt, selected='100', filled=false, entryClicks=0, optionClicks=0, seeAllClicks=0;
   let clicks=0, submitted=0, confirmed=0, pending=false;
+  let zoom=0.75, reductions=0, captures=0, stableReads=0;
   const listeners=new Map();
   const context=vm.createContext({...plans,waitForSubscriptionPayment,AsyncLocalStorage,AbortController,
+    completePostPurchase,setBillingBrowserZoom,readBillingBrowserZoom,process:{platform:'darwin'},
     Date:{now:()=>clock},setTimeout:(fn,ms)=>{clock+=ms;fn();}});
   vm.runInContext(source,context);
   const page={close(){},on(method,fn){listeners.set(method,fn);return ()=>listeners.delete(method);},command:async(method,params)=>{
+    if (method==='Page.navigate') {
+      assert.equal(confirmed,1);
+      assert.equal(params.url,'https://chatgpt.com/settings/billing');
+      phase='billing';
+      return {frameId:'billing'};
+    }
+    if (method==='Page.getLayoutMetrics') return {cssVisualViewport:{zoom}};
+    if (method==='Input.dispatchKeyEvent' && params.type==='rawKeyDown') {
+      assert.equal(phase,'billing');
+      assert.equal(params.key,'-');
+      reductions++;
+      zoom=screenshotZoom;
+    }
     if(method!=='Input.dispatchMouseEvent'||params.type!=='mouseReleased')return{};
     if(phase==='pricing'&&params.x===450){entryClicks++;phase='checkout';enteredAt=clock;return{};}
     if(params.x===740){
@@ -72,7 +89,7 @@ async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), igno
   }};
   context.connectChatGptPage=async()=>page;
   context.fillLoginIfNeeded=async()=>{};
-  context.readAdsPowerLoginState=async()=>({ready:true,origin:'https://chatgpt.com'});
+  context.readAdsPowerLoginState=async()=>({ready:true,origin:'https://chatgpt.com',path:phase==='billing'?'/settings/billing':'/'});
   context.prepareAdsPricingPage=async()=>null;
   context.ensurePersonalPlanType=async()=>{};
   context.readHomeUpgradeEntry=async()=>({text:'Upgrade',region:'top-right'});
@@ -101,19 +118,41 @@ async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), igno
   context.verifyExistingStripeBillingAddress=savedAddress?address:assert.fail;
   context.readSubscribeOutcome=async()=>({});
   context.readSubscribeProgress=async()=>({success:clicks===1});
-  context.runPostPurchaseActions=async()=>{};
+  context.readBillingPanelState=async()=>{
+    const visible=zoom===screenshotZoom;
+    if (visible) stableReads++;
+    return {ready:true,emailLoaded:true,emailVisible:true,planVisible:visible,screenshotReady:visible,layout:String(zoom)};
+  };
+  context.saveViewportScreenshot=async()=>{
+    assert.equal(confirmed,1);
+    assert.equal(zoom,screenshotZoom);
+    assert.equal(stableReads,2);
+    captures++;
+    return '/api/screenshots/fixture.png';
+  };
   const row=savedAddress?{}:{billingName:'fixture',billingAddressLine1:'fixture',billingCity:'fixture',billingState:'OR',billingPostalCode:'00000'};
   const flow=()=>context.runWithTaskBudget(()=>context.openChatGptAndPreparePayment({debugPort:1},row,'Pro',{amount,label:`$${amount} / 月`},
-    ()=>{},()=>{},()=>{},{rechargeType:'ads',onPaymentSubmitted:()=>submitted++,onPaymentConfirmed:()=>confirmed++}),()=>clock<600000,600000);
+    ()=>{},()=>{},()=>{},{rechargeType:'ads',additionalOptions:screenshotZoom?['screenshot']:[],onPaymentSubmitted:()=>submitted++,onPaymentConfirmed:()=>confirmed++}),()=>clock<600000,600000);
   if(ignoreSelection) await assert.rejects(flow,/超过 10 分钟/);
   else if(finalDue!==Number(amount)) await assert.rejects(flow,error=>error.message.includes(`Due today 为 $${finalDue.toFixed(2)}`) && error.message.includes('未提交付款'));
-  else await flow();
+  else {
+    const result=await flow();
+    if (screenshotZoom) {
+      assert.equal(result.screenshotStatus,'completed',result.screenshotError);
+      assert.equal(captures,1);
+      assert.equal(reductions,screenshotZoom===0.75?0:1);
+    }
+  }
   const expectedClicks=Number(!ignoreSelection && finalDue===Number(amount));
   assert.equal(filled,!ignoreSelection);assert.equal(addressAt!==undefined,!ignoreSelection);
   assert.equal(entryClicks,1); assert.equal(seeAllClicks,0);
   assert.equal(optionClicks,amount==='100'||pricingSelection?0:1);
   assert.deepEqual([submitted,clicks,confirmed],[expectedClicks,expectedClicks,expectedClicks]);
 }
+
+test('充值确认后直达账单，75% 放得下立即截图，否则只降一档并按实际比例重新确认',async()=>{
+  for (const screenshotZoom of [0.75,0.7,2/3]) await runFlow('100',{screenshotZoom});
+});
 
 test('三档 Pro 的暂估含税金额不阻止填卡，账单地址重算后精确匹配才提交一次',async()=>{
   for(const amount of amounts)await runFlow(amount);

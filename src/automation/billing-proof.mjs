@@ -6,9 +6,16 @@ export function inspectBillingProof() {
     const rect = node.getBoundingClientRect(), style = getComputedStyle(node);
     return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
   };
-  const inView = node => {
+  const inView = (node, planText = false) => {
     if (!node || !rendered(node)) return false;
-    const rect = node.getBoundingClientRect();
+    let rect = node.getBoundingClientRect();
+    // 套餐标题所在的整行可能很宽，只检查实际文字的位置，避免把空白区域当成套餐。
+    if (planText && document.createRange) {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      rect = range.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+    }
     if (rect.top < 0 || rect.left < 0 || rect.bottom > innerHeight || rect.right > innerWidth) return false;
     // 设置弹窗内部滚动区域也可能裁掉邮箱，不能仅检查顶层 viewport。
     for (let parent = node.parentElement; parent; parent = parent.parentElement) {
@@ -16,13 +23,21 @@ export function inspectBillingProof() {
       if (/(auto|scroll|hidden|clip)/.test(style.overflowY) && (rect.top < bounds.top || rect.bottom > bounds.bottom)) return false;
       if (/(auto|scroll|hidden|clip)/.test(style.overflowX) && (rect.left < bounds.left || rect.right > bounds.right)) return false;
     }
-    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    return Boolean(hit && (node === hit || node.contains(hit)));
+    const visibleAt = fraction => {
+      const hit = document.elementFromPoint(rect.left + rect.width * fraction, rect.top + rect.height / 2);
+      return Boolean(hit && node.contains(hit));
+    };
+    // 单点被图标等挡住不否决整行。大面积遮挡仍等待，邮箱沿用原来的严格判断。
+    return planText ? [0.1,0.3,0.5,0.7,0.9].filter(visibleAt).length >= 4 : visibleAt(0.5);
   };
   const labels = [...document.querySelectorAll('h1,h2,h3,p,span,div')].filter(rendered);
   const billingOpen = location.pathname === '/settings/billing' || labels.some(node => /^Billing$/.test(text(node)) && /^H[1-3]$/.test(node.tagName || ''));
   const emailLabel = labels.find(node => text(node) === 'Billing email');
-  const plan = labels.find(node => /^ChatGPT (Pro|Plus|Team|Business|Go)(?: \d+)?$/.test(text(node)));
+  // 同一账号可能有多条历史套餐。交易行不代表当前订阅，遍历其余候选，优先选可见的标题。
+  const plans = labels.filter(node => /^ChatGPT (Pro|Plus|Team|Business|Go)(?: \d+)?$/.test(text(node))
+    && !node.closest('table,[role="table"],[role="row"],aside,nav,[data-message-author-role]'));
+  const visiblePlan = plans.find(node => inView(node, true));
+  const plan = visiblePlan || plans[0];
   let email;
   // 只在 Billing email 附近找完整邮箱，标题先出现、值仍为空或加载中时继续等待。
   for (let root = emailLabel?.parentElement, depth = 0; root && root !== document.body && depth < 4; root = root.parentElement, depth++) {
@@ -36,7 +51,7 @@ export function inspectBillingProof() {
   // 付款后交易列表可能仍在同步，截图不等交易记录。下载发票仍单独核对最新交易。
   const ready = Boolean(emailLabel && plan) && !/Loading settings/i.test(document.body?.innerText || '');
   const emailVisible = inView(emailLabel) && inView(email);
-  const planVisible = inView(plan);
+  const planVisible = Boolean(visiblePlan);
   const positions = [plan, emailLabel, email].map(node => {
     if (!node) return null;
     const r = node.getBoundingClientRect();
@@ -47,7 +62,7 @@ export function inspectBillingProof() {
 }
 
 // 浏览器原生 Zoom：Mac 用 Cmd，Windows/Linux 用 Ctrl；不使用 CSS 或设备模拟缩放。
-export async function setBillingBrowserZoom(page, waitForValue, platform = process.platform, onStep = () => {}) {
+export async function setBillingBrowserZoom(page, waitForValue, platform = process.platform, onStep = () => {}, smaller = false) {
   const mac = platform === 'darwin';
   const shortcut = async (key, code, windowsVirtualKeyCode, macKeyCode) => {
     // macOS 的 CDP 原生 NSEvent 从 text 构造 characters；缺失时 Cmd+- 不会被菜单快捷键识别。
@@ -56,8 +71,10 @@ export async function setBillingBrowserZoom(page, waitForValue, platform = proce
     await page.command('Input.dispatchKeyEvent', {type:'rawKeyDown', ...event});
     await page.command('Input.dispatchKeyEvent', {type:'keyUp', ...event});
   };
-  const levels = [1, 0.9, 0.8, 0.75];
-  const levelOf = zoom => levels.findIndex(level => Math.abs(zoom - level) < 0.005);
+  // 75% 之后只降一档。有的浏览器直接跳到约 67%，不能继续按减号去追 70%。
+  const levels = smaller ? [1, 0.9, 0.8, 0.75, 0.70] : [1, 0.9, 0.8, 0.75];
+  const levelOf = zoom => smaller && Math.abs(zoom - 2/3) < 0.005 ? levels.length - 1
+    : levels.findIndex(level => Math.abs(zoom - level) < 0.005);
   const percent = zoom => Number.isFinite(zoom) ? Math.round(zoom * 100) + '%' : '未返回缩放值';
   await page.command('Page.bringToFront');
   const initialZoom = await readBillingBrowserZoom(page);
@@ -68,7 +85,7 @@ export async function setBillingBrowserZoom(page, waitForValue, platform = proce
     const reset = level < 0;
     const press = () => reset ? shortcut('0', 'Digit0', 48, 29) : shortcut('-', 'Minus', 189, 27);
     const target = percent(levels[level + 1]);
-    onStep(reset ? '正在重置账单页缩放' : `正在将账单页缩小到 ${target}`);
+    onStep(reset ? '正在重置账单页缩放' : levels[level] === 0.75 ? '账单未完整入镜，正在将浏览器缩放再降一档' : `正在将账单页缩小到 ${target}`);
     await press();
     const before = reset ? initialZoom : levels[level];
     const unchanged = value => Number.isFinite(value) && Math.abs(value - before) < 0.005;

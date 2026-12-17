@@ -10,6 +10,10 @@ function fixture({email = 'fixture@example.invalid', clipped = false, covered = 
       rect:{left:100, right:400, top, bottom:top+24, width:300, height:24},
       style:{display:'block', visibility:'visible', overflowX:'visible', overflowY:'visible'}, ...extra};
     n.getBoundingClientRect = () => n.rect;
+    n.closest = selector => {
+      for (let p=n;p;p=p.parentElement) if (selector.split(',').includes(p.tag)) return p;
+      return null;
+    };
     n.contains = other => {for(let p=other; p; p=p.parentElement) if(p===n) return true; return false;};
     n.querySelectorAll = selector => nodes.filter(other => other!==n && n.contains(other) && selector.split(',').includes(other.tag));
     nodes.push(n);
@@ -21,7 +25,7 @@ function fixture({email = 'fixture@example.invalid', clipped = false, covered = 
     rect:{left:0,right:800,top:0,bottom:clipped?200:600,width:800,height:clipped?200:600},
     style:{overflowY:'auto'},
   });
-  node('h2', 'ChatGPT Pro', 40, panel);
+  const plan = node('h2', 'ChatGPT Pro 100', 40, panel);
   const field = node('section', '', 180, panel);
   node('div', 'Billing email', 180, field);
   const value = node('div', email, 220, field);
@@ -30,8 +34,39 @@ function fixture({email = 'fixture@example.invalid', clipped = false, covered = 
     document:{body,documentElement:root,querySelectorAll:selector=>nodes.filter(n=>selector.split(',').includes(n.tag)),
       elementFromPoint:(x,y)=>covered?body:[...nodes].reverse().find(n=>n.rect.top<=y && n.rect.bottom>=y)},
   });
-  return {context, value, inspect:()=>vm.runInContext(`(${inspectBillingProof.toString()})()`,context)};
+  return {context, value, plan, panel, node, inspect:()=>vm.runInContext(`(${inspectBillingProof.toString()})()`,context)};
 }
+
+test('旧套餐在交易表里不能代替当前套餐，首个候选被裁切时仍检查后续可见标题',()=>{
+  const f=fixture();
+  f.plan.rect.top=-10;
+  const table=f.node('table','',90,f.panel);
+  f.node('span','ChatGPT Pro 100',90,table);
+  assert.equal(f.inspect().screenshotReady,false);
+  f.node('h3','ChatGPT Pro 200',135,f.panel);
+  const result=f.inspect();
+  assert.equal(result.screenshotReady,true);
+  assert.equal(JSON.parse(result.layout)[0][1],135);
+  f.plan.textContent='';
+  f.panel.querySelectorAll('h3')[0].textContent='';
+  assert.equal(f.inspect().ready,false);
+});
+
+test('按套餐文字范围检查，中心点失效仍可通过，大片遮挡或文字越界不通过',()=>{
+  const f=fixture();
+  const doc=f.context.document;
+  const textRect={...f.plan.rect,width:100,right:200};
+  f.plan.rect.right=900;
+  doc.createRange=()=>({selectNodeContents:node=>assert.equal(node,f.plan),getBoundingClientRect:()=>textRect});
+  const hit=doc.elementFromPoint;
+  doc.elementFromPoint=(x,y)=>y<80 && x===150?doc.body:hit(x,y);
+  assert.equal(f.inspect().screenshotReady,true);
+  doc.elementFromPoint=(x,y)=>y<80 && x>=150?doc.body:hit(x,y);
+  assert.equal(f.inspect().screenshotReady,false);
+  doc.elementFromPoint=hit;
+  textRect.left=-10;
+  assert.equal(f.inspect().screenshotReady,false);
+});
 
 test('Billing 标题出现但邮箱未加载时不截图，完整值可见后才就绪且不返回邮箱', () => {
   const f=fixture({email:''});

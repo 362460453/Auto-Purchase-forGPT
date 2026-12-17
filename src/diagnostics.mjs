@@ -96,7 +96,7 @@ function diagnosticEvent(event, times, filter) {
   }
   if (event.type === 'step_started') {
     entry.步骤 = classify(steps, message) || '其他步骤';
-    if (entry.步骤 === '调整账单缩放') entry.缩放百分比 = Number(message.match(/\b(50|67|75|80|90|100|110|125|150|175|200)%/)?.[1]) || undefined;
+    if (entry.步骤 === '调整账单缩放') entry.缩放百分比 = Number(message.match(/\b(50|67|70|75|80|90|100|110|125|150|175|200)%/)?.[1]) || undefined;
   }
   entry.原因 = classify(reasons, message);
   if (event.type === 'row_failed' || event.type === 'row_cancelled') entry.所在步骤 = classify(steps,message);
