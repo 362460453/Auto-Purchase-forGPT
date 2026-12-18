@@ -1,5 +1,5 @@
 import {setTimeout as wait} from 'node:timers/promises';
-import {startAdsPowerProfile} from './adspower.mjs';
+import {startAdsPowerProfile,stopAdsPowerProfile} from './adspower.mjs';
 import {loginStateKind} from './login-state.mjs';
 
 // 本机调试端口只能服务一条账号任务，接口返回相同端口时停止后来的任务。
@@ -164,7 +164,8 @@ export function inspectEmailStep(expected) {
   const fields = home && !scope ? [] : shown(scope,'input[type="email"],input[name="email"]');
   const next = shown(document,'input[type="password"],input[autocomplete="one-time-code"]').length > 0
     || (auth && /^\/(?:email-verification|mfa|log-in\/password)(?:\/|$)/.test(location.pathname));
-  if (!scope || (!home && !login) || fields.length !== 1) return {next};
+  if (!scope || (!home && !login) || fields.length !== 1) return {next,home,
+    verification:auth && /^\/mfa(?:\/|$)/.test(location.pathname)};
   const field = fields[0];
   const form = field.closest('form');
   const buttons = shown(form || scope,'button,[role="button"]').filter(button=>/^(continue|继续)$/i.test(button.innerText.trim()));
@@ -188,7 +189,7 @@ async function waitForPasswordEntry(page,{readForm,signal,report,browser,pause})
     const state = await readForm();
     signal.throwIfAborted();
     if (state.otherAccount) return '验证页面的邮箱与当前行不一致，已停止';
-    if (state.passwordReady) return '';
+    if (state.passwordReady || state.verification || state.avatar) return '';
     if (!clicked && samePoint(previousPoint,state.passwordChoice)) {
       clicked = true;
       await browser.mouseClick(page,state.passwordChoice);
@@ -206,13 +207,24 @@ export async function submitAccountEmail(page, {email,signal,report,browser,paus
     if (navigationInterrupted(error)) return {};
     throw error;
   });
-  const readForm = ()=>read(`(${inspectEmailStep.toString()})(${JSON.stringify(email)})`);
+  const readForm = async()=>{
+    const state = await read(`(${inspectEmailStep.toString()})(${JSON.stringify(email)})`);
+    // 已登录的窗口或人工验证后直接回到首页，转入连续确认，不再寻找登录按钮。
+    if (state.home) {
+      try { state.avatar = hasHomeAvatar(await browser.readAdsPowerLoginState(page,true)); }
+      catch (error) {
+        if (!prompts[error.code] && !navigationInterrupted(error)) throw error;
+      }
+    }
+    return state;
+  };
   const awaitPassword = ()=>waitForPasswordEntry(page,{readForm,signal,report,browser,pause});
   let entryClicked = false, previous, typed = false, repaired = false;
   for (;;) {
     signal.throwIfAborted();
     const state = await readForm();
     if (state.passwordReady) return state.passwordEmailMatches ? '' : '无法确认密码页的邮箱与当前行一致，请核对窗口';
+    if (state.avatar || state.verification) return '';
     if (state.inbox) return awaitPassword();
     if (state.next) return '窗口已在邮箱提交后的页面，请核对当前进度';
     if (state.field) {
@@ -256,11 +268,18 @@ export async function submitAccountEmail(page, {email,signal,report,browser,paus
   }
 }
 
-export async function monitorAccount(page, {signal, report, browser, pause=wait}) {
+function hasHomeAvatar(state) {
+  // 仅升级入口或套餐文字不足以证明已登录。接受明确的个人菜单和折叠侧栏头像。
+  return state?.origin === 'https://chatgpt.com' && state.path === '/' &&
+    loginStateKind(state) === 'home' && state.profile?.point?.priority > 0;
+}
+
+export async function monitorAccount(page, {signal, report, browser, pause=wait, manual=false}) {
   let clicked = false, previous;
   let stable = 0;
   for (;;) {
     signal.throwIfAborted();
+    if (page.socket && page.socket.readyState !== WebSocket.OPEN) return '确认首页头像前登录页已断开';
     let state, prompt;
     try {
       state = await browser.readAdsPowerLoginState(page,true);
@@ -270,7 +289,8 @@ export async function monitorAccount(page, {signal, report, browser, pause=wait}
       prompt = prompts[error.code];
       if (!prompt && !navigationInterrupted(error)) throw error;
     }
-    if (prompt === prompts.not_signed_in) {
+    if (manual && prompt === prompts.not_signed_in) prompt = '请在对应窗口完成登录和验证';
+    if (!manual && prompt === prompts.not_signed_in) {
       const entry = await browser.evaluate(page,'(' + inspectEntry.toString() + ')()')
         .catch(error=>{
           if (navigationInterrupted(error)) return {};
@@ -288,14 +308,14 @@ export async function monitorAccount(page, {signal, report, browser, pause=wait}
       previous = point;
     } else previous = undefined;
     // 登录回跳后可能迟到失效弹窗，每秒检查一次，连续三次看到已登录首页才通过。
-    stable = state?.origin === 'https://chatgpt.com' && loginStateKind(state) === 'home' ? stable + 1 : 0;
+    stable = hasHomeAvatar(state) ? stable + 1 : 0;
     if (stable === 3) return '';
-    report('waiting',prompt || (stable ? '正在确认登录状态' : '等待登录完成并返回首页'));
+    report(manual && !stable ? 'verifying' : 'waiting',prompt || (stable ? '正在确认首页左下角头像' : '等待登录完成并返回首页'));
     await pause(1000,undefined,{signal});
   }
 }
 
-export async function waitForAccountClose(options, originalPort, report, pause=wait) {
+export async function waitForAccountClose(options, originalPort, report, pause=wait, closing=false) {
   const {signal} = options;
   for (;;) {
     signal.throwIfAborted();
@@ -303,14 +323,15 @@ export async function waitForAccountClose(options, originalPort, report, pause=w
     try { port = await activePort(options); }
     catch {
       signal.throwIfAborted();
-      report('manual','暂时无法查询窗口状态，正在重试');
+      report(closing ? 'closing' : 'manual','暂时无法查询窗口状态，正在重试');
     }
     signal.throwIfAborted();
     // 关闭标签或查询失败不能当作完成，只有该编号确认非运行中才完成。
     if (port === null) return '';
     if (port !== undefined) {
       if (originalPort && port !== originalPort) return '该编号已切换窗口，未确认原窗口关闭';
-      report('manual','请手动登录，完成后关闭该浏览器窗口');
+      if (closing) report('closing','已确认登录，等待窗口关闭');
+      else report('manual','窗口仍在运行，请关闭对应窗口以释放并发名额');
     }
     await pause(3000,undefined,{signal});
   }
@@ -361,57 +382,71 @@ export async function openAccount(config, browser, report, signal, onWindow = ()
     if (await activePort(options) !== port) return '窗口已变更，请重新核对';
     await page.command('Page.bringToFront');
     failure = '登录页连接已断开，请重新打开核对';
-    const reason = config.email
-      ? await submitAccountEmail(page,{email:config.email,signal,report,browser})
-      : await monitorAccount(page,{signal,report,browser});
-    if (reason) return reason;
     if (config.email) {
-      signal.throwIfAborted();
-      report('manual','请手动登录，完成后关闭该浏览器窗口');
-      page.close();
-      page = undefined;
-      return await waitForAccountClose(options,port,report);
+      const reason = await submitAccountEmail(page,{email:config.email,signal,report,browser});
+      if (reason) return reason;
     }
-    if (await activePort(options) !== port) return '窗口已变更，请重新核对';
-    return '';
+    signal.throwIfAborted();
+    // 人工验证阶段接管原端口锁，仅重连原标签，不沿用自动操作的十分钟计时。
+    occupiedPort = undefined;
+    return {port,endpoint:ws.href};
   } catch { return failure; }
   finally {
-    // 只断开本任务的调试连接，保留用户正在登录的窗口。
     try { page?.close(); }
     finally { if (occupiedPort) inUseAccountPorts.delete(occupiedPort); }
   }
 }
 
+async function confirmAccount(config, {port,endpoint}, browser, signal, report) {
+  const options = {...config,signal};
+  let page;
+  const disconnect = ()=>page?.close();
+  try {
+    signal.throwIfAborted();
+    page = await browser.connectCdp(endpoint);
+    signal.addEventListener('abort',disconnect,{once:true});
+    const reason = await monitorAccount(page,{signal,report,browser,manual:Boolean(config.email)});
+    if (reason) return reason;
+    // 关窗前再次核对编号和端口。提前关窗或窗口被替换都不能触发关闭指令。
+    signal.throwIfAborted();
+    if (await activePort(options) !== port) return '窗口已关闭或变更，未能确认原窗口';
+    signal.throwIfAborted();
+    report('closing','已确认首页头像，正在关闭对应窗口');
+    const requested = await stopAdsPowerProfile(options);
+    if (!requested) report('manual','已确认登录，自动关闭请求失败，请手动关闭该窗口');
+    return await waitForAccountClose(options,port,report,wait,requested);
+  } catch { return '未能确认登录和关窗，请核对窗口状态'; }
+  finally {
+    signal.removeEventListener('abort',disconnect);
+    disconnect();
+    inUseAccountPorts.delete(port);
+  }
+}
+
 async function runAccountRow(config, browser, controller, emit) {
-  // 十分钟后停止自动操作。窗口还在时只观察关闭状态，不能提前补开下一行。
+  // 自动操作最多十分钟，转入人工验证后持续监测，停止任务会中断检测。
   const budget = 600000;
   const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(budget)]);
-  let last, waitingForClose = false, mayBeOpen = false;
+  let last, mayBeOpen = false;
   const report = (status,message) => {
-    if (status === 'manual') waitingForClose = true;
     if (!controller.signal.aborted && last !== message) emit(status,message);
     last = message;
   };
   report('opening','正在定位窗口');
-  let reason = await browser.runWithTaskBudget(
+  const result = await browser.runWithTaskBudget(
     ()=>openAccount(config,browser,report,signal,()=>{mayBeOpen=true;}),
     ()=>!signal.aborted,Date.now()+budget,signal);
+  const reason = typeof result === 'string'
+    ? (signal.aborted ? '自动操作已超时' : result)
+    : await confirmAccount(config,result,browser,controller.signal,report);
   if (controller.signal.aborted) return;
-  if (signal.aborted) reason = waitingForClose ? '' : '自动操作已超时';
-  // 只有确认窗口关闭才能归还并发位。识别失败、调试断开和超时均不能当成关窗。
-  if (config.email && mayBeOpen && (reason || signal.aborted)) {
-    const notice = reason;
-    try {
-      await waitForAccountClose({...config,signal:controller.signal},null,(status,message)=>{
-        report(status,notice ? notice + '，' + message : message);
-      });
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      throw error;
-    }
+  // 识别失败也要等原窗口关闭才补位，关窗本身不能把失败变成成功。
+  if (mayBeOpen && reason) {
+    await waitForAccountClose({...config,signal:controller.signal},null,(status,message)=>{
+      report(status,reason + '，' + message);
+    });
   }
-  if (!reason && config.email) report('completed','已检测到该浏览器窗口关闭');
-  else report(reason ? 'failed' : 'completed',reason || '首页已连续三次确认登录');
+  report(reason ? 'failed' : 'completed',reason || '已确认首页头像并关闭对应窗口');
 }
 
 // 仅账号任务共用本机的十个名额，不占用充值或续费的并发池。

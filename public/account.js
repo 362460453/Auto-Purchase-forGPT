@@ -104,7 +104,7 @@ export async function runAccountQueue(pending,concurrency,{apiBase,apiKey},signa
 
 function setupAccounts() {
   const get = id=>document.getElementById('account-' + id);
-  const labels = {pending:'待执行',opening:'打开中',waiting:'等待确认',manual:'等待手动关闭',failed:'未通过',
+  const labels = {pending:'待执行',opening:'打开中',waiting:'等待确认',verifying:'等待人工验证',closing:'正在关闭',manual:'等待手动关闭',failed:'未通过',
     completed:'已完成',stopped:'已停止',unavailable:'无法执行'};
   const isComplete = row=>row.status === 'completed';
   const canRun = row=>Boolean(row.email) && ['pending','failed','stopped'].includes(row.status);

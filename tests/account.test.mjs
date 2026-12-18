@@ -91,7 +91,7 @@ test('登录按钮稳定才点一次，验证提示、过期弹窗和导航重�
       assert.equal(check,true);
       const step = steps.shift();
       assert.ok(step);
-      if (step === 'home') return {origin:'https://chatgpt.com',ready:true,home:true};
+      if (step === 'home') return {origin:'https://chatgpt.com',path:'/',ready:true,home:true,profile:{point:{priority:2}}};
       if (step === 'navigation') throw new Error('Execution context was destroyed');
       throw Object.assign(new Error('ignored'),{code:step});
     },
@@ -211,7 +211,7 @@ test('慢网络超过 30 秒后才显示按钮，每三秒检查并在坐标稳�
   assert.equal(clicks,1);
 });
 
-test('已有密码页只有在邮箱匹配时才能开始等待窗口关闭',async()=>{
+test('已有密码页只有在邮箱匹配时才能开始监测首页头像',async()=>{
   const check=passwordEmailMatches=>submitAccountEmail({}, {
     email:'one@example.invalid',signal:new AbortController().signal,report(){},
     browser:{async evaluate(){return {next:true,passwordReady:true,passwordEmailMatches};}},
@@ -381,4 +381,60 @@ test('从本行继续沿用并发数和原行顺序，跳过已完成行，执�
   assert.deepEqual(opened,[[2,['88','15','46'].map(id=>[id,id+'@example.invalid'])]]);
   assert.equal(buttons[0][1].disabled,false);
   assert.ok(buttons.slice(1).every(pair=>pair[1].disabled));
+});
+
+test('人工验证时不点登录，只有首页明确头像连续三次才通过',async()=>{
+  const home={origin:'https://chatgpt.com',path:'/',ready:true,home:true};
+  const avatar={...home,profile:{point:{priority:2}}};
+  const compact={...home,profile:{point:{priority:1}}};
+  const steps=['not_signed_in',home,avatar,avatar,{...home,profile:{point:{priority:0}}},
+    avatar,avatar,{...avatar,manualVerification:true},avatar,avatar,{...avatar,path:'/settings'},
+    compact,compact,compact];
+  const browser={async readAdsPowerLoginState(){
+    const step=steps.shift();
+    assert.ok(step);
+    if(typeof step==='string') throw Object.assign(Error(),{code:step});
+    return step;
+  }};
+  assert.equal(await monitorAccount({}, {browser,signal:new AbortController().signal,manual:true,
+    report(){},pause:async ms=>assert.equal(ms,1000)}),'');
+  assert.equal(steps.length,0);
+});
+
+test('人工验证后只关闭本行窗口并等到停用才完成，提前关窗和换端口均未通过',async t=>{
+  for (const mode of ['early','changed','success']) {
+    const events=[],stops=[];
+    let reads=0,checks=0,closed=false;
+    const response=Object.assign(new EventEmitter(),{writeHead(){},write(line){
+      const event=JSON.parse(line);
+      events.push(event);
+      if(event.status==='completed') assert.ok(closed);
+    },end(){}});
+    const fetchMock=t.mock.method(globalThis,'fetch',async url=>{
+      assert.match(url,/serial_number=99$/);
+      if(url.includes('/stop?')){
+        stops.push(reads);
+        return Response.json({code:0});
+      }
+      checks++;
+      if(mode==='early' && checks>2 || mode==='changed' && checks>3 || stops.length) closed=true;
+      return Response.json({code:0,data:{status:closed?'Inactive':'Active',
+        debug_port:mode==='changed' && checks===3?'6789':'1234'}});
+    });
+    const browser={runWithTaskBudget:fn=>fn(),
+      getTargets:async()=>[{type:'page',id:'own',url:'https://chatgpt.com/',webSocketDebuggerUrl:'ws://127.0.0.1:1234/devtools/page/own'}],
+      connectCdp:async()=>({command(){},close(){}}),
+      evaluate:async()=>mode==='success'?{home:true}:{passwordReady:true,passwordEmailMatches:true},
+      readAdsPowerLoginState:async()=>{
+        if(mode==='early') throw Error('disconnected');
+        reads++;
+        return {origin:'https://chatgpt.com',path:'/',ready:true,home:true,profile:{point:{priority:2}}};
+      }};
+    await handleAccount({request:{headers:{'content-type':'application/json'}},response,browser,busyProfiles:new Set(),
+      parseBody:async()=>({serialNumber:'99',email:'one@example.invalid'})});
+    fetchMock.mock.restore();
+    assert.deepEqual(stops,mode==='success'?[4]:[]);
+    assert.equal(events.at(-1).status,mode==='success'?'completed':'failed');
+    assert.ok(closed);
+  }
 });
