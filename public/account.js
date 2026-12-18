@@ -73,45 +73,33 @@ export async function buildAccountTemplate(ExcelJS = globalThis.ExcelJS) {
   return workbook.xlsx.writeBuffer();
 }
 
-export async function submitWindowEmail({serial:serialNumber,email},settings,signal,update) {
-  const {apiBase,apiKey} = settings;
-  const response = await fetch('/api/accounts/open',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({serialNumber,apiBase,apiKey,email}),signal});
-  if (!response.ok) {
-    update('failed',(await response.json()).error || '无法打开窗口');
-    return false;
-  }
-  let buffer = '';
-  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
-    const lines = (buffer + chunk).split('\n');
-    buffer = lines.pop();
-    for (const line of lines) {
-      const {status,message} = JSON.parse(line);
-      update(status,message);
-      if (status === 'completed' || status === 'failed') return status === 'completed';
+export async function runAccountQueue(pending,concurrency,{apiBase,apiKey},signal,refresh=()=>{}) {
+  // 整批只发送一次，索引按实际提交的行快照映射，不能使用完成顺序或原表格行号。
+  const rows = pending.map(({serial:serialNumber,email})=>({serialNumber,email}));
+  const unfinished = new Set(pending.keys());
+  try {
+    const response = await fetch('/api/accounts/open',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({rows,concurrency,apiBase,apiKey}),signal});
+    if (!response.ok) return (await response.json()).error || '无法启动账号任务';
+    let buffer = '';
+    for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+      const lines = (buffer + chunk).split('\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        const {index,status,message} = JSON.parse(line);
+        if (!unfinished.has(index)) continue;
+        pending[index].update(status,message);
+        if (status === 'completed' || status === 'failed') unfinished.delete(index);
+        refresh();
+      }
     }
+  } catch {
+    // 停止等待和连接异常只更新未结束行，不覆盖已完成行。
   }
-  throw new Error('连接已中断');
-}
-
-export async function runAccountQueue(pending,concurrency,settings,signal,refresh=()=>{}) {
-  let nextIndex = 0;
-  async function work() {
-    // 同步领取下标，从任一空位补下一行，停止后不会再打开新窗口。
-    while (!signal.aborted && nextIndex < pending.length) {
-      const row = pending[nextIndex++];
-      row.update('opening','正在打开窗口');
-      try {
-        await submitWindowEmail(row,settings,signal,row.update);
-      } catch {
-        if (signal.aborted) row.update('stopped','已停止等待');
-        else row.update('failed','连接中断，无法确认关窗，暂停此并发位');
-        // 断流后服务端无法再确认关窗，该工作线程不能继续领下一行。
-        return;
-      } finally { refresh(); }
-    }
+  for (const index of unfinished) {
+    if (signal.aborted) pending[index].update('stopped','已停止等待');
+    else pending[index].update('failed','连接中断，请核对窗口状态');
   }
-  await Promise.all(Array.from({length:Math.min(concurrency,pending.length)},work));
 }
 
 function setupAccounts() {
@@ -192,7 +180,10 @@ function setupAccounts() {
     controller = new AbortController();
     const {signal} = controller;
     refresh();
-    try { await runAccountQueue(pending,concurrency,settings,signal,refresh); }
+    try {
+      const error = await runAccountQueue(pending,concurrency,settings,signal,refresh);
+      if (error) showError(error);
+    }
     finally { controller = null; refresh(); }
   }
   get('template').onclick = async ()=>{

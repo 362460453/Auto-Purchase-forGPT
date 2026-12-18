@@ -382,53 +382,100 @@ export async function openAccount(config, browser, report, signal, onWindow = ()
   }
 }
 
-export async function handleAccount({request,response,parseBody,send,busyProfiles,browser}) {
-  if (!isLocalAccountRequest(request)) {
-    return send(response,403,{error:'请从本机控制台打开'});
-  }
-  let config;
-  try { config = accountConfig(await parseBody(request)); }
-  catch { return send(response,400,{error:'请检查编号、邮箱和本机接口地址'}); }
-  const key = 'ads:' + config.serialNumber;
-  if (busyProfiles.has(key)) return send(response,409,{error:'该窗口正在执行其他任务'});
-  if (response.destroyed) return;
-  // 与充值、续费共用编号互斥。状态仅发给发起页，不进付款记录或全局广播。
-  busyProfiles.add(key);
-  const controller = new AbortController();
-  response.once('close',()=>controller.abort());
+async function runAccountRow(config, browser, controller, emit) {
   // 十分钟后停止自动操作。窗口还在时只观察关闭状态，不能提前补开下一行。
   const budget = 600000;
   const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(budget)]);
   let last, waitingForClose = false, mayBeOpen = false;
   const report = (status,message) => {
     if (status === 'manual') waitingForClose = true;
-    if (!response.destroyed && last !== message) response.write(JSON.stringify({status,message}) + '\n');
+    if (!controller.signal.aborted && last !== message) emit(status,message);
     last = message;
   };
+  report('opening','正在定位窗口');
+  let reason = await browser.runWithTaskBudget(
+    ()=>openAccount(config,browser,report,signal,()=>{mayBeOpen=true;}),
+    ()=>!signal.aborted,Date.now()+budget,signal);
+  if (controller.signal.aborted) return;
+  if (signal.aborted) reason = waitingForClose ? '' : '自动操作已超时';
+  // 只有确认窗口关闭才能归还并发位。识别失败、调试断开和超时均不能当成关窗。
+  if (config.email && mayBeOpen && (reason || signal.aborted)) {
+    const notice = reason;
+    try {
+      await waitForAccountClose({...config,signal:controller.signal},null,(status,message)=>{
+        report(status,notice ? notice + '，' + message : message);
+      });
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      throw error;
+    }
+  }
+  if (!reason && config.email) report('completed','已检测到该浏览器窗口关闭');
+  else report(reason ? 'failed' : 'completed',reason || '首页已连续三次确认登录');
+}
+
+// 仅账号任务共用本机的十个名额，不占用充值或续费的并发池。
+let reservedSlots = 0;
+export async function handleAccount({request,response,parseBody,send,busyProfiles,browser}) {
+  if (!isLocalAccountRequest(request)) return send(response,403,{error:'请从本机控制台打开'});
+  let configs, concurrency, batch;
   try {
-    response.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-store'});
-    report('opening','正在定位窗口');
-    let reason = await browser.runWithTaskBudget(
-      ()=>openAccount(config,browser,report,signal,()=>{mayBeOpen=true;}),
-      ()=>!signal.aborted,Date.now()+budget,signal);
-    if (controller.signal.aborted) return;
-    if (signal.aborted) reason = waitingForClose ? '' : '自动操作已超时';
-    // 只有确认窗口关闭才能归还并发位。识别失败、调试断开和超时均不能当成关窗。
-    if (config.email && mayBeOpen && (reason || signal.aborted)) {
-      const notice = reason;
+    const input = await parseBody(request);
+    batch = input.rows !== undefined;
+    concurrency = batch ? input.concurrency : 1;
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 10)
+      return send(response,400,{error:'并发数请输入 1 到 10 之间的整数'});
+    if (batch) {
+      if (!Array.isArray(input.rows) || !input.rows.length || input.rows.length > 100)
+        return send(response,400,{error:'账号任务需包含 1 到 100 行'});
+      const connection = accountConnection(input);
+      configs = input.rows.map(({serialNumber,email})=>{
+        if (!validSerial(serialNumber) || !validEmail(email)) throw new Error();
+        return {serialNumber,email,...connection};
+      });
+    } else configs = [accountConfig(input)]; // 兼容未刷新页面的单行请求。
+  } catch { return send(response,400,{error:'请检查编号、邮箱和本机接口地址'}); }
+
+  const keys = configs.map(config=>'ads:' + config.serialNumber);
+  if (new Set(keys).size !== keys.length) return send(response,400,{error:'同一批次请勿重复提交编号'});
+  if (keys.some(key=>busyProfiles.has(key))) return send(response,409,{error:'所选窗口正在执行其他任务'});
+  const slots = Math.min(configs.length,concurrency);
+  if (reservedSlots + slots > 10) return send(response,409,{error:'多个页面的账号并发合计不能超过 10'});
+  if (response.destroyed) return;
+
+  const controller = new AbortController();
+  response.once('close',()=>controller.abort());
+  // 一批仅占一条响应流。按请求内下标回传进度，不把邮箱或密钥写入全局日志。
+  const owned = new Set(keys);
+  for (const key of owned) busyProfiles.add(key);
+  reservedSlots += slots;
+  let cursor = 0;
+  async function worker() {
+    while (!controller.signal.aborted && cursor < configs.length) {
+      // 领取下标与取出行之间不能等待，只有上一窗口确认关闭后才继续领下一行。
+      const index = cursor++;
+      const emit = (status,message)=>{
+        if (!response.destroyed) response.write(JSON.stringify({index,status,message}) + '\n');
+      };
       try {
-        await waitForAccountClose({...config,signal:controller.signal},null,(status,message)=>{
-          report(status,notice ? notice + '，' + message : message);
-        });
-      } catch (error) {
-        if (controller.signal.aborted) return;
-        throw error;
+        await runAccountRow(configs[index],browser,controller,emit);
+      } catch {
+        // 异常断流无法确认窗口是否关闭，停用这个名额，不能冒险多开。
+        if (!controller.signal.aborted) emit('failed','窗口状态异常，已暂停此并发位');
+        return;
+      } finally {
+        busyProfiles.delete(keys[index]);
+        owned.delete(keys[index]);
       }
     }
-    if (!reason && config.email) report('completed','已检测到该浏览器窗口关闭');
-    else report(reason ? 'failed' : 'completed',reason || '首页已连续三次确认登录');
+  }
+  try {
+    response.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-store'});
+    await Promise.all(Array.from({length:slots},worker));
   } finally {
-    busyProfiles.delete(key);
+    controller.abort();
+    for (const key of owned) busyProfiles.delete(key);
+    reservedSlots -= slots;
     response.end();
   }
 }

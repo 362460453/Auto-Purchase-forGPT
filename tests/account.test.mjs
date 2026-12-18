@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {buildAccountTemplate,readAccountFile,submitWindowEmail,parseAccountIds,runAccountQueue} from '../public/account.js';
+import {buildAccountTemplate,readAccountFile,parseAccountIds,runAccountQueue} from '../public/account.js';
 import {accountConfig,accountTarget,monitorAccount,openAccount,handleAccount,submitAccountEmail,waitForAccountClose,findAccountRows} from '../src/automation/account.mjs';
 import {accountBrowser} from '../src/automation/gpt-upgrade.mjs';
 
@@ -252,16 +252,15 @@ test('邮箱句点走 Period 虚拟键，仍逐字符输入原文',async()=>{
   assert.ok(period.every(event=>event.code==='Period' && event.windowsVirtualKeyCode===190));
 });
 
-test('邮箱提交仅传当前行编号和邮箱及本机设置，中途断流不会误报成功',async t=>{
-  const messages=[];
+test('只提交一批编号和邮箱，乱序回传和断流不覆盖已完成行',async t=>{
+  const rows=['77','99'].map(serial=>({serial,email:serial+'@example.invalid',hasPassword:true,update(status){this.status=status;}}));
   t.mock.method(globalThis,'fetch',async(url,options)=>{
     assert.equal(url,'/api/accounts/open');
-    assert.deepEqual(JSON.parse(options.body),{serialNumber:'77',apiBase:'http://localhost',email:'one@example.invalid'});
-    return new Response('{"status":"waiting","message":"等待"}\n{"status":"manual","message":"等待关闭"}\n');
+    assert.deepEqual(JSON.parse(options.body),{rows:rows.map(r=>({serialNumber:r.serial,email:r.email})),concurrency:2,apiBase:'http://localhost'});
+    return new Response([{index:1,status:'completed'},{index:0,status:'manual'}].map(x=>JSON.stringify(x)+'\n').join(''));
   });
-  await assert.rejects(submitWindowEmail({serial:'77',email:'one@example.invalid',hasPassword:true},
-    {apiBase:'http://localhost',extra:'ignore'},new AbortController().signal,s=>messages.push(s)),/中断/);
-  assert.deepEqual(messages,['waiting','manual']);
+  await runAccountQueue(rows,2,{apiBase:'http://localhost',extra:'ignore'},new AbortController().signal);
+  assert.deepEqual(rows.map(r=>r.status),['failed','completed']);
 });
 
 test('账号核对与充值续费按编号互斥，断开后释放当前行且不操作其他窗口',async()=>{
@@ -280,37 +279,41 @@ test('账号核对与充值续费按编号互斥，断开后释放当前行且�
   assert.deepEqual([...busyProfiles],['ads:1']);
 });
 
-test('并发五个窗口，人工关一个只补一个，断流不补位，始终使用对应行邮箱',async t=>{
-  const rows=Array.from({length:7},(_,i)=>({serial:String(i+1),email:(i+1)+'@example.invalid',update(){}}));
-  const streams=new Map(), opened=[];
-  t.mock.method(globalThis,'fetch',async(_,options)=>{
-    const {serialNumber,email}=JSON.parse(options.body);
-    opened.push([serialNumber,email]);
-    return new Response(new ReadableStream({start(c){
-      streams.set(serialNumber,c);
-      c.enqueue(new TextEncoder().encode('{"status":"manual","message":"等待关闭"}\n'));
-    }}));
-  });
-  const tick=()=>new Promise(resolve=>setImmediate(resolve));
-  const close=serial=>{
-    const stream=streams.get(serial);
-    stream.enqueue(new TextEncoder().encode('{"status":"completed","message":"已关闭"}\n'));
-    stream.close();
-  };
-  const running=runAccountQueue(rows,5,{},new AbortController().signal);
-  await tick();
-  assert.equal(opened.length,5);
-  streams.get('2').close();
-  await tick();
-  assert.equal(opened.length,5);
-  close('4');
-  await tick();
-  assert.equal(opened.length,6);
-  close('1');
-  await tick();
-  assert.deepEqual(opened,rows.map(r=>[r.serial,r.email]));
-  for(const id of ['3','5','6','7'])close(id);
-  await running;
+test('本地队列支持 1、6、10 个窗口，关一个补一个，断流停止领取并释放编号',async()=>{
+  for(const concurrency of [1,6,10]){
+    const busyProfiles=new Set(), events=[], releases=[];
+    const rows=Array.from({length:13},(_,i)=>({serialNumber:String(100+i),email:i+'@example.invalid'}));
+    const response=Object.assign(new EventEmitter(),{writeHead(){},write(line){events.push(JSON.parse(line));},end(){}});
+    const browser={runWithTaskBudget:async(_work,_active,_deadline,signal)=>{
+      const pending=Promise.withResolvers();
+      releases.push(pending.resolve);
+      signal.addEventListener('abort',()=>pending.resolve(''),{once:true});
+      return pending.promise;
+    }};
+    const args={request:{headers:{'content-type':'application/json'}},response,browser,busyProfiles,
+      parseBody:async()=>({rows,concurrency}),send:(_,code)=>code};
+    const run=handleAccount(args);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(releases.length,concurrency);
+    assert.equal(await handleAccount(args),409);
+    releases[concurrency-1]('');
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(releases.length,concurrency+1);
+    assert.deepEqual(events.filter(e=>e.status==='opening').map(e=>e.index),Array.from({length:concurrency+1},(_,i)=>i));
+    assert.equal(events.find(e=>e.status==='completed').index,concurrency-1);
+    response.emit('close');
+    await run;
+    assert.equal(releases.length,concurrency+1);
+    assert.equal(busyProfiles.size,0);
+  }
+});
+
+test('本地账号批次拒绝非法并发数和重复编号',async()=>{
+  const row={serialNumber:'99',email:'one@example.invalid'};
+  for(const input of [{rows:[row,row],concurrency:1},...[0,1.5,11,'6'].map(concurrency=>({rows:[row],concurrency}))]){
+    assert.equal(await handleAccount({request:{headers:{'content-type':'application/json'}},response:{},
+      parseBody:async()=>input,send:(_,code)=>code,busyProfiles:new Set()}),400);
+  }
 });
 
 test('页面断开后保留编号和并发位，只有窗口关闭才结束响应',async t=>{
@@ -355,9 +358,9 @@ test('从本行继续沿用并发数和原行顺序，跳过已完成行，执�
   t.after(()=>{if(previous) Object.defineProperty(globalThis,'document',previous);else delete globalThis.document;});
   globalThis.document={getElementById:get,createElement:()=>({})};
   t.mock.method(globalThis,'fetch',async(_,options)=>{
-    const row=JSON.parse(options.body);
-    opened.push([row.serialNumber,row.email]);
-    return new Response('{"status":"completed","message":"已关闭"}\n');
+    const {rows,concurrency}=JSON.parse(options.body);
+    opened.push([concurrency,rows.map(r=>[r.serialNumber,r.email])]);
+    return new Response(rows.map((_,index)=>JSON.stringify({index,status:'completed',message:'已关闭'})+'\n').join(''));
   });
   const opened=[];
   const settings=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
@@ -373,9 +376,9 @@ test('从本行继续沿用并发数和原行顺序，跳过已完成行，执�
   assert.equal(buttons[1][1].textContent,'从本行继续');
   const running=buttons[1][1].onclick();
   assert.ok(buttons.every(pair=>pair.every(button=>button.disabled)));
-  assert.deepEqual(opened.map(row=>row[0]),['88','15']);
+  assert.equal(opened.length,1);
   await running;
-  assert.deepEqual(opened,['88','15','46'].map(id=>[id,id+'@example.invalid']));
+  assert.deepEqual(opened,[[2,['88','15','46'].map(id=>[id,id+'@example.invalid'])]]);
   assert.equal(buttons[0][1].disabled,false);
   assert.ok(buttons.slice(1).every(pair=>pair[1].disabled));
 });
