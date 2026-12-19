@@ -55,8 +55,11 @@ export function inspectHostedRenewal(amount, expectedFields) {
   const hit = point && document.elementFromPoint(point.x,point.y);
   const canSubmit = button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' && button.getAttribute('aria-busy') !== 'true'
     && /^Pay(?:\s|$)/.test(button.innerText.trim()) && hit && button.contains(hit);
-  const declined = /(?:your card (?:was|has been|is) declined|your payment (?:was declined|failed)|insufficient funds)/i.test(text);
-  return {ready,matchesAmount,fieldsMatch,canSubmit:Boolean(canSubmit),point,declined};
+  // 只带出页面实际命中的付款提示片段，避免把相邻邮箱、卡资料或发票内容写入日志。
+  const failure = matchesAmount && !/\binvoice paid\b/i.test(text)
+    ? text.match(/\b(?:your card (?:was|has been|is) declined(?: for insufficient funds)?|your payment (?:was declined|failed)|(?:your card has )?insufficient funds)\b[.!]?(?: (?:Please )?(?:try (?:again|a different card|another payment method)|use a different card|contact your bank)[.!]?)?/i)?.[0] || ''
+    : '';
+  return {ready,matchesAmount,fieldsMatch,canSubmit:Boolean(canSubmit),point,failure};
 }
 
 export function renewalCardValues(row) {
@@ -105,9 +108,27 @@ export async function submitHostedRenewal(billing, invoice, row, due, {
   // 只用账单页上同一笔的 Paid 确认成功。付款标签保留给可能出现的人工验证。
   let lastRefresh = Date.now();
   const selected = {plan:due.plan,date:due.date,amount:due.amount};
+  let previousFailure = '';
   await wait(async () => {
     if ((await readBilling(selected).catch(() => null))?.paid) return true;
-    if ((await read().catch(() => null))?.declined) throw new Error('RENEWAL_DECLINED');
+    const failure = (await read().catch(() => null))?.failure || '';
+    // 提交前已存在的旧提示不能证明本次失败。导航中断、文案变化或提示消失都重新计数。
+    if (failure && failure !== button.failure && failure === previousFailure) {
+      const reason = /insufficient funds/i.test(failure) ? '银行卡余额不足'
+        : /^your card/i.test(failure) ? '银行卡付款被拒绝'
+        : /declined/i.test(failure) ? '付款被拒绝' : '付款失败，页面未说明具体原因';
+      const detail = reason + '（付款页原文：' + failure + '）';
+      step('连续两次确认' + detail + '，5 秒后关闭窗口');
+      // 必须在清理发票标签之前停留，仍受原整行截止时间和人工终止控制。
+      await sleep(5000);
+      throw Object.assign(new Error(detail),{code:'RENEWAL_PAYMENT_FAILED'});
+    }
+    previousFailure = failure;
+    if (failure && failure !== button.failure) {
+      // 首次命中先等待一秒再复查同笔账单和提示，防止页面瞬时错误触发关窗。
+      await sleep(1000);
+      return false;
+    }
     if (Date.now()-lastRefresh >= 12000) {
       lastRefresh = Date.now();
       await billing.command('Page.reload').catch(() => {});
@@ -128,7 +149,10 @@ export async function payRenewalInvoice(billing, row, {
   const readDue = (original = null) => {
     let previous;
     return wait(async () => {
-      if (await dismissBillingPopup()) previous = null;
+      if (await dismissBillingPopup()) {
+        previous = null;
+        return null;
+      }
       const state = await readBilling();
       if (!state || state.due && state.emailStatus === 'loading') return null;
       if (original && (!state.due || ['plan','date','amount'].some(key=>state[key]!==original[key]))) {
@@ -161,6 +185,8 @@ export async function payRenewalInvoice(billing, row, {
     let targetId, invoice;
     try {
       step('点击待付账单并确认新标签');
+      // 账单稳定后也可能迟到弹窗，消除后重新确认原账单和坐标，不能沿用遮挡前的位置。
+      if (await dismissBillingPopup()) invoiceDue = await readDue(invoiceDue);
       const current = await readBilling();
       if (current?.emailStatus !== 'match' || current.href !== invoiceDue.href || current.amount !== invoiceDue.amount
         || !current.point || Math.abs(current.point.x-invoiceDue.point.x)>2 || Math.abs(current.point.y-invoiceDue.point.y)>2) {

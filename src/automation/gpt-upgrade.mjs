@@ -34,8 +34,8 @@ const ROW_STOP_MESSAGE = '用户终止本行，已结束等待';
 const ROW_TIMEOUT_MESSAGE = '超过 10 分钟最大处理时间，已终止当前任务';
 // 每行只建立一次截止时间；所有页面等待、CDP 命令和附加动作共享它，进入新阶段不得重新计时。
 const taskWaitScope = new AsyncLocalStorage();
-function runWithTaskBudget(work, isActive, deadline = Date.now() + ROW_TIMEOUT_MILLISECONDS, signal) {
-  return taskWaitScope.run({ deadline, isActive, signal }, work);
+function runWithTaskBudget(work, isActive, deadline = Date.now() + ROW_TIMEOUT_MILLISECONDS, signal, renewal = false) {
+  return taskWaitScope.run({ deadline, isActive, signal, renewal }, work);
 }
 // 手动终止与 10 分钟上限共用同一中断通道；注册表只保存当前行的控制句柄，不保存账号或卡资料。
 function createRowInterruption({index, deadline, controller, registerRowControl, onInterrupt}) {
@@ -395,14 +395,14 @@ async function clickExactText(client, text, options = {}) {
 async function waitForNavigationTransition(confirmState, retryClick, timeoutMilliseconds, message, {
   onStep = () => {},
   retryMessage = '设置导航尚未跳转，已重新定位并补点一次，继续等待页面变化',
-  pollMilliseconds,
+  pollMilliseconds, retryAfter = 8000,
 } = {}) {
   const started = Date.now();
   let retried = false;
-  // 8 秒只触发一次当前导航控件的补点，不是阶段超时；之后仍等待原整行截止时间。
+  // 仅触发一次当前导航控件的补点，仍等待原整行截止时间。
   return waitForValue(async () => {
     if (await confirmState()) return true;
-    if (!retried && Date.now() - started >= 8000) {
+    if (!retried && Date.now() - started >= retryAfter) {
       assertTaskActive();
       // 重试函数必须重新读取当前坐标；目标暂时不存在时继续等，不能点击旧位置。
       if (await retryClick()) {
@@ -1908,9 +1908,11 @@ async function verifyExistingStripeBillingAddress(debugPort, checkout) {
 const ACCOUNT_SETTINGS_CONTROLS = '[role="menu"] button,[role="menu"] a,[role="menu"] [role="button"],[role="menuitem"]';
 
 function inspectSettingsBlankPoint(scope = 'home', requireDialog = false) {
+  const renewal = scope === 'renewal';
   const billing = scope === 'billing';
   if (location.origin !== 'https://chatgpt.com'
-    || (billing ? !['/', '/settings/billing'].includes(location.pathname)
+    || (renewal ? !(location.pathname === '/' || /^\/settings(?:\/|$)/.test(location.pathname)) || location.hash === '#pricing'
+      : billing ? !['/', '/settings/billing'].includes(location.pathname)
       : /^\/(auth|checkout|settings)(\/|$)/.test(location.pathname) || location.hash === '#pricing')) return null;
   const dialogSelector = 'dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"]';
   const interactive = 'a,button,input,select,textarea,label,summary,form,iframe,video,[role="button"],[role="link"],[role="menu"],[role="menuitem"],[role="radio"],[role="tab"],[contenteditable],[onclick],[tabindex]:not([tabindex="-1"])';
@@ -1922,7 +1924,13 @@ function inspectSettingsBlankPoint(scope = 'home', requireDialog = false) {
   const reviewPayment = /Review payment method|检查付款方式|核对付款方式|查看付款方式/i;
   const manualDialog = /CAPTCHA|verify (?:your identity|your email|you are human)|verification code|security check|two-factor authentication|sign in|log in|sign up|身份验证|验证码|安全检查|两步验证/i;
   const text = node => String(node.innerText || node.textContent || '').trim();
-  const safeToDismiss = billing
+  // 续费通知文案随套餐和拒付原因变化。保护设置面板本身、登录及安全验证，不能点进表单。
+  const safeToDismiss = renewal
+    ? visibleDialogs.length && !visibleDialogs.some(node => manualDialog.test(text(node))
+      || /(?:^|\n)(?:Security and login|安全和登录|安全与登录)\s*(?:\n|$)/i.test(text(node))
+      // 付款提示内有 1×1 的银行卡单选框。它不需要人工输入，仍可点遮罩，保留验证码和支付表单。
+      || node.querySelector?.('input:not([type="radio"]):not([type="hidden"]),textarea,select,iframe,[contenteditable="true"]'))
+    : billing
     ? visibleDialogs.some(node => reviewPayment.test(text(node)))
     : !visibleDialogs.some(node => manualDialog.test(text(node))
       || /^(Settings|设置)(?:\s|$)/i.test(text(node)) || node.querySelector?.('input,iframe'));
@@ -1942,27 +1950,53 @@ function inspectSettingsBlankPoint(scope = 'home', requireDialog = false) {
     if (x<2 || y<2 || x>=innerWidth-2 || y>=innerHeight-2
       || dialogs.some(rect=>x>=rect.left && x<=rect.right && y>=rect.top && y<=rect.bottom)) continue;
     const hit = document.elementFromPoint(x,y);
-    if (hit && !hit.closest(interactive) && !hit.closest(dialogSelector) && getComputedStyle(hit).cursor !== 'pointer') return {x,y};
+    if (!hit || hit.closest(dialogSelector)) continue;
+    if (!hit.closest(interactive) && getComputedStyle(hit).cursor !== 'pointer') return {x,y};
+    // 有些遮罩自己监听点击。只有无控件语义、覆盖整个视口的固定背景才允许例外。
+    if (renewal && hit.tagName === 'DIV' && getComputedStyle(hit).position === 'fixed'
+      && !hit.closest('[role], [tabindex], [contenteditable], a, button, form, label') && !hit.parentElement?.closest(interactive)) {
+      const rect = hit.getBoundingClientRect();
+      if (rect.left <= 0 && rect.top <= 0 && rect.right >= innerWidth && rect.bottom >= innerHeight) return {x,y};
+    }
   }
   return null;
 }
 
 function createOverlayDismissal(page, onStep, scope = 'home') {
+  // 仅续费在同一行的首页、设置、账单和截图期间重复检测，其他流程保持原规则。
+  const renewal = taskWaitScope.getStore()?.renewal;
+  if (renewal) scope = 'renewal';
   let clicked = false;
   return async ({allowBlank = false, skip = () => false} = {}) => {
-    if (clicked) return false;
+    if (clicked && !renewal) return false;
     const read = () => evaluate(page, `(${inspectSettingsBlankPoint.toString()})(${JSON.stringify(scope)},${!allowBlank})`).catch(() => null);
     const first = await read();
-    if (!Number.isFinite(first?.x) || !Number.isFinite(first?.y)) return false;
-    // 弹窗可能仍在动画或已自行消失，复查同一空白点后只点一次。
+    if (!Number.isFinite(first?.x) || !Number.isFinite(first?.y)) {
+      clicked = false;
+      return false;
+    }
+    if (clicked) return false;
+    // 弹窗可能仍在动画或已自行消失，复查同一空白点后再点击。
     await sleep(250);
     if (await skip()) return false;
     const point = await read();
     if (!point || point.x !== first.x || point.y !== first.y) return false;
     assertTaskActive();
     clicked = true;
-    onStep(scope === 'billing' ? '点击付款方式提示外的空白处' : '点击首页提示外的空白处');
+    onStep(renewal ? '点击续费弹窗外的空白处' : scope === 'billing' ? '点击付款方式提示外的空白处' : '点击首页提示外的空白处');
     await mouseClick(page, point);
+    if (renewal) {
+      // 动画结束后重新读取遮挡状态，同一个未消失的弹窗最多补点一次。
+      await sleep(350);
+      const remaining = await read();
+      if (remaining && remaining.x === point.x && remaining.y === point.y && !await skip()) {
+        assertTaskActive();
+        await mouseClick(page, remaining);
+        await sleep(350);
+        const last = await read();
+        clicked = last?.x === point.x && last?.y === point.y;
+      } else clicked = false;
+    }
     return true;
   };
 }
@@ -2047,6 +2081,7 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
       && state.point.y >= 0 && state.point.y <= state.viewport.height;
     const readPoint = async () => (await readAdsPowerLoginState(homePage))?.profile;
     const menuOrSettings = async () => await readSettingsPageState(homePage) || await readSettingsMenuState(homePage);
+    const renewal = taskWaitScope.getStore()?.renewal;
     const dismissHomePopup = createOverlayDismissal(homePage, onStep);
     const skip = () => readSettingsPageState(homePage);
     let nextRecoveryAt = Date.now()+8000;
@@ -2059,33 +2094,62 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
     };
     // 账号菜单已打开或 Settings 已由页面跳转时直接接续，避免再次点头像反而关掉菜单。
     const openMenu = async () => {
-      let previousPoint;
+      let previousPoint, disabledReported = false;
+      // 续费头像出现后只等 150 毫秒复核坐标，未出现时继续轮询，不能因页面慢而提前失败。
+      const settle = renewal ? 150 : DOM_POLL_MILLISECONDS;
       const entry = await waitForValue(async () => {
         if (await menuOrSettings()) return {opened:true};
-        await dismissHomePopup({skip});
+        if (await dismissHomePopup({skip}) && renewal) {
+          previousPoint = null;
+          return null;
+        }
         const state = await readPoint();
         const point = validPoint(state) ? state.point : null;
-        if (!point) await clearObstruction();
+        if (!point && !renewal) await clearObstruction();
+        // 实机首页会先渲染禁用的头像占位，记录一次等待原因，不在不可点击阶段发送鼠标事件。
+        if (renewal && !point && !disabledReported && await evaluate(homePage,
+          `Boolean(document.querySelector('button[aria-label="Open profile menu"][aria-disabled="true"]'))`)) {
+          disabledReported = true;
+          onStep('首页头像已显示，等待页面启用头像按钮');
+        }
         const stable = point && previousPoint && Math.abs(point.x-previousPoint.x)<=2 && Math.abs(point.y-previousPoint.y)<=2;
         previousPoint = point;
         return stable ? {point} : null;
-      }, Boolean, PROFILE_AVATAR_WAIT_MILLISECONDS, '等待可点击且位置稳定的左下角头像');
+      }, Boolean, PROFILE_AVATAR_WAIT_MILLISECONDS, '等待可点击且位置稳定的左下角头像', settle);
       if (!entry.opened) {
         onStep('点击左下角头像，等待账号菜单');
         await mouseClick(homePage, entry.point);
-        await waitForNavigationTransition(menuOrSettings, async () => {
-          await clearObstruction();
+        let retriedAt = 0, redirected = false;
+        // 头像点下后提示可能才出现，补点用完后仍须每秒检查。菜单没打开时不能一直等到整行超时。
+        const checkMenu = async () => {
+          if (await menuOrSettings()) return true;
+          if (!renewal || redirected || await dismissHomePopup({skip})) return false;
+          if (!retriedAt || Date.now() - retriedAt < 2000) return false;
+          // 仅已登录首页、无验证且头像仍可见时直达账单，不再反复点击头像。
+          const state = await readAdsPowerLoginState(homePage,true);
+          if (loginStateKind(state) !== 'home' || !validPoint(state.profile) || await menuOrSettings()) return false;
+          assertTaskActive();
+          onStep('头像补点后菜单仍未打开，直接进入账单');
+          redirected = true;
+          await homePage.command('Page.navigate',{url:'https://chatgpt.com/settings/billing'});
+          return false;
+        };
+        await waitForNavigationTransition(checkMenu, async () => {
+          if (!renewal) await clearObstruction();
           if (await menuOrSettings()) return false;
           const state = await readPoint();
           if (!validPoint(state)) return false;
-          await sleep(250);
+          await sleep(settle);
           if (await menuOrSettings()) return false;
           const stable = await readPoint();
           if (!validPoint(stable) || Math.abs(state.point.x-stable.point.x)>2 || Math.abs(state.point.y-stable.point.y)>2) return false;
           await mouseClick(homePage, stable.point);
+          retriedAt = Date.now();
           return true;
         }, PROFILE_AVATAR_WAIT_MILLISECONDS, '头像点击后等待 Settings 菜单', {
           onStep,
+          // 续费等两秒仍无菜单再复核补点，其他入口沿用八秒，避免点击已打开的头像菜单。
+          retryAfter: renewal ? 2000 : 8000,
           pollMilliseconds: SETTINGS_POLL_MILLISECONDS,
         });
       }
@@ -2094,6 +2158,7 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
     if (await readSettingsPageState(homePage)) return attached;
 
     nextRecoveryAt = Date.now()+8000;
+    let missingMenuSince, reopened = false;
     onStep('点击 Settings');
     await clickAndConfirm(
       homePage,
@@ -2104,6 +2169,14 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
         retryNavigation: true, onStep,
         recoverNavigation: async () => {
           if (await clearObstruction()) await openMenu();
+          // 弹窗收起时可能连同已打开的菜单一起消失，确认持续两秒缺失后重新展开一次。
+          if (renewal && !reopened && !await menuOrSettings()) {
+            missingMenuSince ??= Date.now();
+            if (Date.now() - missingMenuSince >= 2000) {
+              reopened = true;
+              await openMenu();
+            }
+          } else missingMenuSince = undefined;
           return readSettingsPageState(homePage);
         },
         timeoutMilliseconds: 10000,
@@ -2301,7 +2374,10 @@ async function captureAccountInvoice(page, {debugPort}, onStep = () => {}) {
     };
     await dismissBillingPopup();
     onStep('点击 Billing，等待 Transaction history 最新交易');
-    await clickAndConfirm(billing,'Billing',{alternateTexts:['账单'],region:'left',stabilityMilliseconds:600},async()=>Boolean((await read())?.ready),20000,'Billing 的交易记录尚未加载');
+    const ready = async()=>Boolean((await read())?.ready);
+    const recovery = taskWaitScope.getStore()?.renewal
+      ? {retryNavigation:true,onStep,recoverNavigation:ready,waitForPageLoad:false} : {};
+    await clickAndConfirm(billing,'Billing',{alternateTexts:['账单'],region:'left',stabilityMilliseconds:600,...recovery},ready,20000,'Billing 的交易记录尚未加载');
     let state;
     while(true){
       assertTaskActive();state=await read();
@@ -2820,7 +2896,7 @@ function fingerprintBrowser(rechargeType) {
     : {field:'adsPowerSerialNumber', name:'AdsPower', start:startAdsPowerProfile, stop:stopAdsPowerProfile};
 }
 
-export async function runAdditionalJob({jobId, row, option, options, rechargeType = 'ads', apiBase, apiKey, verificationPassword = '', onEvent = () => {}, registerRowControl = () => {}}) {
+export async function runAdditionalJob({jobId, row, renewalMode = false, option, options, rechargeType = 'ads', apiBase, apiKey, verificationPassword = '', onEvent = () => {}, registerRowControl = () => {}}) {
   const selectedOptions=resolveAdditionalOptions(options ?? [option], rechargeType, true);
   if(!selectedOptions.length)throw new Error('至少选择一个附加功能');
   const checkOnly = selectedOptions.includes('accountCheck');
@@ -2874,7 +2950,7 @@ export async function runAdditionalJob({jobId, row, option, options, rechargeTyp
         emit({type:'additional_progress', ...selected(), message:`${prefix}：${label} 结果已更新`});
       },
     }, step, message => emit({type:'login_verification_required', message:`${prefix}：${message}`}));
-  }, () => active, deadline, controller.signal);
+  }, () => active, deadline, controller.signal, renewalMode);
   try {
     result = await Promise.race([work, interruption.wait]);
   } catch (error) {
@@ -2931,7 +3007,7 @@ export async function runAdditionalBatch({rows, additionalOptions, concurrency=1
 }
 
 export async function runRenewalBatch({rows, renewal, additionalOptions, concurrency, shouldStop, ...common}) {
-  if (!renewal) return runAdditionalBatch({rows,additionalOptions,concurrency,shouldStop,...common});
+  if (!renewal) return runAdditionalBatch({rows,additionalOptions,concurrency,shouldStop,...common,renewalMode:true});
   const {jobId,apiBase,apiKey,onEvent,registerRowControl} = common;
   const results = await runWithConcurrency(rows,concurrency,async (row,position) => {
     const index = row.__uiIndex ?? position;
@@ -2963,17 +3039,23 @@ export async function runRenewalBatch({rows, renewal, additionalOptions, concurr
       page = await connectChatGptPage(profile.debugPort,{preferHome:true});
       settings = await openAccountSettings(page,profile.debugPort,step);
       const billing = settings.page;
-      if (!(await readBillingPanelState(billing)).billingOpen) {
-        await clickAndConfirm(billing,'Billing',{alternateTexts:['账单'],region:'left',stabilityMilliseconds:600},
-          async () => (await readBillingPanelState(billing)).billingOpen,20000,'账单设置尚未打开');
-      }
+      const dismissBillingPopup = createOverlayDismissal(billing,step,'billing');
+      const billingReady = async () => {
+        await dismissBillingPopup();
+        return (await readBillingPanelState(billing)).billingOpen;
+      };
+      step('进入账单，检查是否有遮挡弹窗');
+      await clickAndConfirm(billing,'Billing',{
+        alternateTexts:['账单'],region:'left',stabilityMilliseconds:600,waitForPageLoad:false,
+        retryNavigation:true,onStep:step,recoverNavigation:billingReady,
+      },billingReady,20000,'账单设置尚未打开');
       const ws = profile.browserWs || (await fetch(`http://127.0.0.1:${profile.debugPort}/json/version`,{
         signal:controller.signal,
       }).then(response=>response.json())).webSocketDebuggerUrl;
       browser = await connectCdp(ws);
       const result = await payRenewalInvoice(billing,row,{
         browser,getTargets:()=>getTargets(profile.debugPort),connect:connectCdp,evaluate,wait:waitForValue,sleep,click:mouseClick,step,
-        dismissBillingPopup:createOverlayDismissal(billing, step, 'billing'),
+        dismissBillingPopup,
         fill:(client,selector,value,label)=>focusAndType(client,selector,value,{label,normalize:normalizeDigits,intervalMilliseconds:110}),
         onSubmit:()=>{assertTaskActive();submitted=true;},
         onPaid:async (result, invoicePage)=>{
@@ -2992,17 +3074,17 @@ export async function runRenewalBatch({rows, renewal, additionalOptions, concurr
         },
       });
       if (!result.paid) proof=initialPostPurchaseResult([]);
-    },()=>active,deadline,controller.signal);
+    },()=>active,deadline,controller.signal,true);
     try {
       await Promise.race([work,interruption.wait]);
     } catch (error) {
-      const declined = error.message === 'RENEWAL_DECLINED';
+      const paymentFailed = error.code === 'RENEWAL_PAYMENT_FAILED';
       const known = /^(账单邮箱与导入|最上方待付账单|打开了多个新标签|待付账单需要本行|待付账单已变化|原待付账单已变化|Stripe 发票页面仍无法打开)/.test(error.message);
       if (!payment) {
-        paymentReviewRequired = submitted && !declined;
+        paymentReviewRequired = submitted && !paymentFailed;
         terminal = paymentReviewRequired || error.code === 'ROW_STOPPED' ? 'row_cancelled' : 'row_failed';
         message = paymentReviewRequired ? '付款已提交，结果待核实'
-          : declined ? '银行卡付款被拒绝'
+          : paymentFailed ? error.message
           : error.code === 'ROW_STOPPED' ? ROW_STOP_MESSAGE
           : known ? error.message
           : error.message === ROW_TIMEOUT_MESSAGE ? `${stage}超时，${ROW_TIMEOUT_MESSAGE}`

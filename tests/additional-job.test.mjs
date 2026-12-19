@@ -364,3 +364,131 @@ test('独立附加任务发现未登录时跳过所有动作并报告原因', as
   assert.match(result.invoiceError,/ChatGPT 未登录/);
   assert.match(events.at(-1).message,/ChatGPT 未登录/);
 });
+
+test('续费从账号页进入账单时先消除拒付提示，后续新弹窗也能关闭，保留人工验证和设置面板',async()=>{
+  const context=vm.createContext({AsyncLocalStorage,AbortController,setTimeout:callback=>callback()});
+  vm.runInContext(source,context);
+  const rect={left:250,right:650,top:150,bottom:550,width:400,height:400};
+  const modal={innerText:'Pro 100 plan failed to renew\nYour renewal payment was declined.\nTry again',getBoundingClientRect:()=>rect};
+  const backdrop={closest:()=>null};
+  let visible=true, clicks=0, blocked=false, loaded=false;
+  Object.assign(context,{location:{origin:'https://chatgpt.com',pathname:'/settings/account'},innerWidth:900,innerHeight:700,
+    getComputedStyle:()=>({visibility:'visible',display:'block',cursor:'auto'}),
+    document:{readyState:'complete',querySelectorAll:selector=>selector.startsWith('dialog')?(visible?[modal]:[]):[
+      {innerText:'Billing',getAttribute:()=>null,contains:hit=>hit===button,getBoundingClientRect:()=>({left:10,top:300,width:100,height:40})}],
+      elementFromPoint:x=>visible?backdrop:x===60?button:null}});
+  const button={};
+  context.evaluate=async(_,expression)=>vm.runInContext(expression,context);
+  context.mouseClick=async(_,point)=>{
+    if(!visible){assert.equal(point.x,60);loaded=true;return;}
+    assert.ok(point.x<rect.left || point.x>rect.right || point.y<rect.top || point.y>rect.bottom);
+    clicks++;
+    if(!blocked)visible=false;
+  };
+  assert.equal(context.inspectSettingsBlankPoint('billing',true),null);
+  await context.runWithTaskBudget(async()=>{
+    const dismiss=context.createOverlayDismissal({},()=>{},'billing');
+    await context.clickAndConfirm({},'Billing',{retryNavigation:true,region:'left',recoverNavigation:async()=>{
+      await dismiss();
+      return false;
+    }},async()=>loaded,3000,'未进入账单');
+    assert.equal(clicks,1);
+    assert.equal(loaded,true);
+    context.location.pathname='/settings/billing';
+    visible=true;
+    modal.innerText='新的提示';
+    assert.equal(await dismiss(),true);
+    assert.equal(clicks,2);
+    visible=true;
+    for(const text of ['Verify your identity','Settings\nSecurity and login\nBilling','验证码']){
+      modal.innerText=text;
+      assert.equal(await dismiss(),false);
+    }
+    modal.innerText='提示';
+    context.location.pathname='/checkout/';
+    assert.equal(await dismiss(),false);
+    context.location.pathname='/';
+    blocked=true;
+    assert.equal(await dismiss(),true);
+    assert.equal(await dismiss(),false);
+    assert.equal(clicks,4);
+  },()=>true,Date.now()+5000,undefined,true);
+});
+
+test('续费付款提示内的银行卡单选框不阻止点击遮罩，人工输入和验证仍保留',()=>{
+  const ctx=vm.createContext({AsyncLocalStorage,AbortController});
+  vm.runInContext(source,ctx);
+  let type='radio';
+  const dialog={innerText:'Review payment method\nPro 100 plan failed to renew\nPay now',
+    getBoundingClientRect:()=>({left:360,right:840,top:122,bottom:591,width:480,height:469}),
+    querySelector:selector=>selector.includes('input')&&!selector.includes(':not([type="'+type+'"])')?{}:null};
+  Object.assign(ctx,{location:{origin:'https://chatgpt.com',pathname:'/'},innerWidth:1200,innerHeight:744,
+    getComputedStyle:()=>({visibility:'visible',display:'block',cursor:'auto'}),
+    document:{querySelectorAll:()=>[dialog],elementFromPoint:()=>({closest:()=>null})}});
+  assert.equal(ctx.inspectSettingsBlankPoint('renewal',true).y,61);
+  for(type of ['password','text','number'])assert.equal(ctx.inspectSettingsBlankPoint('renewal',true),null);
+  type='radio';
+  dialog.innerText='Verify your identity';
+  assert.equal(ctx.inspectSettingsBlankPoint('renewal',true),null);
+});
+
+test('续费头像稳定后即点，迟到弹窗持续检测，补点后菜单不出现才直达账单',async()=>{
+  for(const mode of ['normal','late','fallback']){
+    let clock=0,menu=false,opened=false,blocked=false;
+    const clicks=[],routes=[];
+    const context=vm.createContext({AsyncLocalStorage,AbortController,loginStateKind,Date:{now:()=>clock},
+      setTimeout:(fn,ms)=>{clock+=ms;fn();}});
+    vm.runInContext(source,context);
+    const page={command:async(method,params)=>{if(method==='Page.navigate'){routes.push(params.url);opened=true;}}};
+    const viewport={width:1200,height:800};
+    context.ensureHomePageForBillingProof=async()=>({page});
+    context.readSettingsPageState=async()=>opened;
+    context.readSettingsMenuState=async()=>menu;
+    context.readAdsPowerLoginState=async()=>({ready:true,home:true,profile:{viewport,point:blocked?null:{x:24,y:700}}});
+    context.evaluate=async(_page,expression)=>expression.includes('inspectSettingsBlankPoint')
+      ? blocked?{x:700,y:60}:null : {readyState:'complete',viewport,point:menu?{x:110,y:650}:null};
+    context.mouseClick=async(_page,{x})=>{
+      clicks.push([x,clock]);
+      if(x===24){
+        if(mode==='normal') menu=true;
+        if(mode==='late' && clicks.length===2) blocked=true;
+      } else if(x===700){blocked=false;menu=true;}
+      else opened=true;
+    };
+    await context.runWithTaskBudget(()=>context.openAccountSettings(page,1),()=>true,12000,undefined,true);
+    assert.equal(clicks[0][1],150);
+    assert.deepEqual(clicks.map(([x])=>x),mode==='normal'?[24,110]:mode==='late'?[24,24,700,110]:[24,24]);
+    if(mode!=='normal')assert.equal(clicks[1][1],2300);
+    assert.deepEqual(routes,mode==='fallback'?['https://chatgpt.com/settings/billing']:[]);
+    assert.ok(clock<6000);
+  }
+});
+
+test('续费设置入口消失两秒后重新展开菜单，禁用头像只提示一次',async()=>{
+  let clock=0,menu=true,opened=false;
+  const actions=[],steps=[];
+  const context=vm.createContext({AsyncLocalStorage,AbortController,Date:{now:()=>clock},
+    setTimeout:(fn,ms)=>{clock+=ms;fn();}});
+  vm.runInContext(source,context);
+  const page={command:async()=>({})};
+  const viewport={width:1200,height:800};
+  context.ensureHomePageForBillingProof=async()=>({page});
+  context.readSettingsPageState=async()=>opened;
+  context.readSettingsMenuState=async()=>menu;
+  context.readAdsPowerLoginState=async()=>({profile:{viewport,point:clock<3000?null:{x:24,y:700}}});
+  context.evaluate=async(_page,expression)=>{
+    if(expression.includes('inspectSettingsBlankPoint'))return null;
+    if(expression.includes('Open profile menu'))return clock<3000;
+    if(!actions.length)menu=false;
+    return {readyState:'complete',viewport,point:menu?{x:110,y:650}:null};
+  };
+  context.mouseClick=async(_page,{x})=>{
+    actions.push(x);
+    assert.ok(clock>=3150);
+    if(x===24)menu=true;
+    else opened=true;
+  };
+  await context.runWithTaskBudget(()=>context.openAccountSettings(page,1,msg=>steps.push(msg)),()=>true,10000,undefined,true);
+  assert.deepEqual(actions,[24,110]);
+  assert.equal(steps.filter(s=>s.includes('等待页面启用')).length,1);
+});
