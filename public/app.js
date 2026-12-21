@@ -2,10 +2,12 @@ import { loadRecentHistory, scheduleHistoryRefresh, rememberHistoryRows } from '
 import { twoFactorStatusText, cpaStatusText, invoiceStatusText } from './task-export.js';
 import { buildResultsExcel } from './task-excel.js';
 import { parseCsv } from './csv.js';
+import { BROWSER_SERIAL_COLUMN, browserNames, browserConnection as connectionFor, moreLoginDefaultBase, setBrowserSelectionBusy } from './browser-selection.js';
 
 const $ = (selector) => document.querySelector(selector);
 const csvColumns = {
   ads: ['adsPowerSerialNumber', 'email', 'cardNumber', 'expires_at', 'cvv', 'mailAccess'],
+  morelogin: ['moreLoginSerialNumber', 'email', 'cardNumber', 'expires_at', 'cvv', 'mailAccess'],
   bit: ['bitBrowserId', 'email', 'cardNumber', 'expires_at', 'cvv', 'mailAccess'],
   'google-incognito': ['email', 'password', 'cardNumber', 'expires_at', 'cvv', 'mailAccess'],
 };
@@ -30,6 +32,8 @@ const settings = {
   apiKey: typeof stored.apiKey === 'string' ? stored.apiKey : defaultSettings.apiKey,
   bitApiBase: stored.bitApiBase || defaultSettings.bitApiBase,
   bitApiKey: typeof stored.bitApiKey === 'string' ? stored.bitApiKey : defaultSettings.bitApiKey,
+  moreLoginApiBase: stored.moreLoginApiBase || moreLoginDefaultBase,
+  moreLoginApiKey: typeof stored.moreLoginApiKey === 'string' ? stored.moreLoginApiKey : '',
   verificationPassword: typeof stored.verificationPassword === 'string' ? stored.verificationPassword : '',
 };
 // 用户提供的 OR 地址按整条维护；街道、城市、州、邮编不得拆开随机组合。
@@ -69,6 +73,13 @@ function csvRows(text, type) {
   const records = parseCsv(text);
   const header = (records.shift() || []).map((value, index) => index === 0 ? value.replace(/^\uFEFF/, '') : value);
   const columns = csvColumns[type] || csvColumns.ads;
+  if (type !== 'google-incognito') {
+    const serialColumn = header.indexOf(BROWSER_SERIAL_COLUMN);
+    if (serialColumn >= 0) {
+      if (header.includes(columns[0]) || header.lastIndexOf(BROWSER_SERIAL_COLUMN) !== serialColumn) throw new Error('CSV 浏览器序号列重复');
+      header[serialColumn] = columns[0];
+    }
+  }
   // 比特客户端可提供 ID 表头，内部统一按 bitBrowserId 传递窗口 ID。
   if (type === 'bit' && !header.includes('bitBrowserId')) {
     const idIndex = header.findIndex(column => column.toLowerCase() === 'id');
@@ -181,21 +192,17 @@ function startFromRow(index) {
   return startJob(taskRows);
 }
 const additionalLabels = {screenshot:'截图', invoice:'下载发票', cpa:'CPA', '2fa':'2FA'};
-const browserNames = {ads:'AdsPower', bit:'比特浏览器', 'google-incognito':'谷歌无痕模式'};
-function profileField() { return rechargeType === 'bit' ? 'bitBrowserId' : 'adsPowerSerialNumber'; }
-function browserConnection() {
-  return rechargeType === 'bit'
-    ? {apiBase:settings.bitApiBase, apiKey:settings.bitApiKey}
-    : {apiBase:settings.apiBase, apiKey:settings.apiKey};
-}
+function profileField() { return rechargeType === 'google-incognito' ? 'adsPowerSerialNumber' : csvColumns[rechargeType][0]; }
+function browserConnection() { return connectionFor(rechargeType,settings); }
 function canRunAdditional(index) {
   return rechargeType !== 'google-incognito' && !jobRunning && Boolean(rows[index]);
 }
 function renderRows() {
   const fingerprint = rechargeType !== 'google-incognito';
+  setBrowserSelectionBusy('purchase',jobRunning);
   $('#start').textContent = selectedAdditionalOptions().includes('accountCheck') ? '开始账号检查' : '启动所选任务 ↗';
   $('#password-heading').hidden = fingerprint;
-  $('#profile-heading').textContent = rechargeType === 'bit' ? '比特窗口 ID / 序号' : 'AdsPower 编号';
+  $('#profile-heading').textContent = rechargeType === 'bit' ? '比特窗口 ID / 序号' : rechargeType === 'morelogin' ? 'MoreLogin 序号' : 'AdsPower 编号';
   $('#task-body').innerHTML = rows.map((row, index) => {
     const state = rowStates[index] || {};
     const checked = state.executionMode === 'additional' && state.additionalOptions?.includes('accountCheck');
@@ -221,7 +228,7 @@ function renderRows() {
   }).join('');
   $('#export-results').disabled = rows.length === 0 || exportRunning;
   $('#export-results').textContent = exportRunning ? '正在导出…' : '导出 Excel';
-  for (const control of document.querySelectorAll('#purchase-option, #csv-file, #recharge-type, #billing-state, #concurrency, input[name=planAmount], input[name=multiplier], input[name=additionalOptions]')) control.disabled = jobRunning || (control.id==='purchase-option'&&!fingerprint) || (['planAmount','multiplier'].includes(control.name)&&!purchaseSelected()) || (control.name === 'additionalOptions' && ['accountCheck', 'invoice', 'cpa', '2fa'].includes(control.value) && !fingerprint);
+  for (const control of document.querySelectorAll('#purchase-option, #csv-file, #billing-state, #concurrency, input[name=planAmount], input[name=multiplier], input[name=additionalOptions]')) control.disabled = jobRunning || (control.id==='purchase-option'&&!fingerprint) || (['planAmount','multiplier'].includes(control.name)&&!purchaseSelected()) || (control.name === 'additionalOptions' && ['accountCheck', 'invoice', 'cpa', '2fa'].includes(control.value) && !fingerprint);
   $('#task-count').textContent = `${rows.length} 条`;
   $('#task-table-wrap').classList.toggle('scrollable', rows.length > 10);
   $('#task-list').hidden = rows.length===0; $('#start').disabled = jobRunning || !hasExecutionSelection() || rows.length === 0 || !rows.some((_, index) => canRetryRow(index)); $('#retry-failed').disabled = jobRunning || retryIndexes().length === 0; $('#stop-all').disabled = !jobRunning || stopRequested;
@@ -231,21 +238,59 @@ function loadSettingsForm() {
   $('#adspower-api-key').value = settings.apiKey;
   $('#bitbrowser-api-base').value = settings.bitApiBase;
   $('#bitbrowser-api-key').value = settings.bitApiKey;
+  $('#morelogin-api-base').value = settings.moreLoginApiBase;
+  $('#morelogin-api-key').value = settings.moreLoginApiKey;
   $('#verification-password').value = settings.verificationPassword;
 }
-$('#settings-open').addEventListener('click', () => { loadSettingsForm(); $('#settings-dialog').showModal(); });
-$('#settings-cancel').addEventListener('click', () => $('#settings-dialog').close());
+const settingsDialog = $('#settings-dialog');
+const settingsTabs = [...document.querySelectorAll('[data-settings-tab]')];
+function showSettingsTab(category) {
+  for (const tab of settingsTabs) {
+    const selected = tab.dataset.settingsTab === category;
+    tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    $('#' + tab.getAttribute('aria-controls')).hidden = !selected;
+  }
+}
+settingsTabs.forEach((tab, index) => {
+  tab.addEventListener('click', () => showSettingsTab(tab.dataset.settingsTab));
+  tab.addEventListener('keydown', (event) => {
+    const last = settingsTabs.length - 1;
+    const next = {ArrowLeft:index === 0 ? last : index - 1, ArrowRight:index === last ? 0 : index + 1, Home:0, End:last}[event.key];
+    if (!Number.isInteger(next)) return;
+    event.preventDefault();
+    settingsTabs[next].click();
+    settingsTabs[next].focus();
+  });
+});
+$('#settings-open').addEventListener('click', () => {
+  loadSettingsForm();
+  showSettingsTab(rechargeType === 'google-incognito' ? 'ads' : rechargeType);
+  settingsDialog.showModal();
+  $('[data-settings-tab][aria-selected="true"]').focus();
+});
+for (const id of ['#settings-cancel', '#settings-close']) {
+  $(id).addEventListener('click', () => settingsDialog.close());
+}
+$('#settings-form').addEventListener('invalid', (event) => {
+  // 保存时原生表单也会校验隐藏分类，先切到第一个有误的字段所在页签。
+  if (event.target !== $('#settings-form input:invalid')) return;
+  const tabId = event.target.closest('.settings-pane')?.getAttribute('aria-labelledby');
+  if (tabId) showSettingsTab($('#' + tabId).dataset.settingsTab);
+}, true);
 $('#settings-form').addEventListener('submit', (event) => {
   event.preventDefault();
   settings.apiBase = $('#adspower-api-base').value.trim().replace(/\/$/, '');
   settings.apiKey = $('#adspower-api-key').value.trim();
   settings.bitApiBase = $('#bitbrowser-api-base').value.trim().replace(/\/$/, '') || defaultSettings.bitApiBase;
   settings.bitApiKey = $('#bitbrowser-api-key').value.trim();
+  settings.moreLoginApiBase = $('#morelogin-api-base').value.trim().replace(/\/$/, '') || moreLoginDefaultBase;
+  settings.moreLoginApiKey = $('#morelogin-api-key').value.trim();
   // 现有密码由用户在本地设置，不写进源码或 CSV；保留空格，避免改变用户的实际密码。
   settings.verificationPassword = $('#verification-password').value;
   localStorage.setItem('gpt-upgrade-settings', JSON.stringify({...storedSettings(), ...settings}));
-  $('#settings-dialog').close();
-  $('#activity').textContent = '浏览器设置已保存';
+  settingsDialog.close();
+  $('#activity').textContent = '本地设置已保存';
 });
 $('#recharge-type').addEventListener('change', (event) => {
   if (jobRunning) { event.target.value = rechargeType; return; }
@@ -261,6 +306,7 @@ $('#recharge-type').addEventListener('change', (event) => {
   }
   $('#ads-plan-options').hidden = incognito;
   $('#incognito-plan-options').hidden = !incognito;
+  $('#download-incognito-template').hidden = !incognito;
   rows = [];
   rowStates.length = 0;
   failedIndexes = [];
@@ -301,20 +347,23 @@ $('#csv-file').addEventListener('change', async (event) => {
     $('#start').disabled = true;
   }
 });
-$('#download-template').addEventListener('click', (event) => {
-  event.preventDefault();
-  const columns = csvColumns[rechargeType] || csvColumns.ads;
-  const header = columns.join(',');
-  const example = rechargeType === 'ads'
-    ? '10001,name@example.com,4111111111111111,0931,123,'
-    : rechargeType === 'bit' ? ',name@example.com,4111111111111111,0931,123,'
-      : 'name@example.com,填入邮箱密码,4111111111111111,0931,123,name@example.com----client_id----refresh_token';
-  const blob = new Blob([`${header}\n${example}\n`], {type:'text/csv'});
+function downloadCsvTemplate(columns, example, filename) {
+  const blob = new Blob([`\uFEFF${columns.join(',')}\n${example}\n`], {type:'text/csv;charset=utf-8'});
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
-  link.download = rechargeType === 'bit' ? 'gpt-upgrade-bitbrowser-template.csv' : 'gpt-upgrade-template.csv';
+  link.download = filename;
   link.click();
   URL.revokeObjectURL(link.href);
+}
+$('#download-template').addEventListener('click', (event) => {
+  event.preventDefault();
+  downloadCsvTemplate([BROWSER_SERIAL_COLUMN,...csvColumns.ads.slice(1),'gpt密码','gpt2fa','快速接码'],
+    '10001,name@example.com,4111111111111111,0931,123,,,,', 'gpt-upgrade-template.csv');
+});
+$('#download-incognito-template').addEventListener('click', (event) => {
+  event.preventDefault();
+  downloadCsvTemplate(csvColumns['google-incognito'],
+    'name@example.com,填入邮箱密码,4111111111111111,0931,123,name@example.com----client_id----refresh_token', 'gpt-upgrade-incognito-template.csv');
 });
 $('#refresh-history').addEventListener('click', loadRecentHistory);
 void loadRecentHistory();

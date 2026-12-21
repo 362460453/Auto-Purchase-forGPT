@@ -4,14 +4,14 @@ export function resolveAdditionalOptions(value, rechargeType = 'ads', independen
   if (!Array.isArray(value)) throw new Error('附加选项必须为数组');
   // 账号检查只走独立任务，禁止误传到购买或付款后的附加步骤。
   if (value.includes('accountCheck')) {
-    if (!independent || value.length !== 1 || !['ads','bit'].includes(rechargeType)) {
+    if (!independent || value.length !== 1 || !['ads','bit','morelogin'].includes(rechargeType)) {
       throw new Error('账号检查只能在指纹浏览器中单独执行，不能与充值或其他操作同时勾选');
     }
     return ['accountCheck'];
   }
   for (const option of value) {
     if (!['screenshot', 'invoice', 'cpa', '2fa'].includes(option)) throw new Error('不支持的附加选项');
-    if (['invoice', 'cpa', '2fa'].includes(option) && !['ads', 'bit'].includes(rechargeType)) throw new Error('下载发票 / CPA / 2FA 附加选项仅支持指纹浏览器');
+    if (['invoice', 'cpa', '2fa'].includes(option) && !['ads', 'bit', 'morelogin'].includes(rechargeType)) throw new Error('下载发票 / CPA / 2FA 附加选项仅支持指纹浏览器');
   }
   return [...new Set(value)];
 }

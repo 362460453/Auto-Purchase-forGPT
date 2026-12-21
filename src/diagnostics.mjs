@@ -25,7 +25,7 @@ const steps = [
   [/核对账单邮箱和最上方/, '检查待付账单'], [/点击待付账单/, '进入续费付款页'], [/逐字段填写本行银行卡/, '填写续费银行卡'],
   [/重新核对卡号/, '复核续费银行卡'], [/提交一次付款/, '等待续费结果'], [/发票|invoice/i, '发票'], [/交易|transaction history/i, '查询交易'], [/待付账单|续费/, '续费账单'],
   [/打开账单|Billing/i, '打开账单'], [/2FA|验证器|两步验证/i, '两步验证'], [/CPA|授权|Codex/i, '授权导出'],
-  [/标签/, '定位浏览器标签'], [/启动.*浏览器|启动 AdsPower/, '启动窗口'], [/登录|验证码/, '检查登录'],
+  [/标签/, '定位浏览器标签'], [/启动.*浏览器|启动 (?:AdsPower|MoreLogin)/, '启动窗口'], [/登录|验证码/, '检查登录'],
   [/补点升级/, '补点升级入口'], [/定位到左下角/, '定位账号旁升级入口'], [/定位到右上角/, '定位右上升级入口'],
   [/定位到首页优惠/, '定位优惠入口'], [/套餐页已加载/, '套餐页就绪'], [/已点击首页入口/, '等待套餐页'],
   [/升级入口|Upgrade|Free offer|Claim offer/i, '识别升级入口'], [/首页/, '加载首页'],
@@ -70,7 +70,7 @@ export function parseDiagnosticRange(query) {
 
 function diagnosticEvent(event, times, filter) {
   const message = typeof event.message === 'string' ? event.message : '';
-  const prefix = /^第 (\d+) 条 \/ (?:AdsPower (\d+)|比特浏览器 [^：]+|谷歌无痕模式)：/.exec(message);
+  const prefix = /^第 (\d+) 条 \/ (?:(?:AdsPower|MoreLogin) (\d+)|比特浏览器 [^：]+|谷歌无痕模式)：/.exec(message);
   const index = event.index ?? (prefix ? Number(prefix[1])-1 : undefined);
   const batch = typeof event.jobId === 'string' && jobPattern.test(event.jobId) ? event.jobId : undefined;
   if (filter.job && batch !== filter.job) return;
@@ -83,7 +83,7 @@ function diagnosticEvent(event, times, filter) {
   if (filter.index !== undefined && index !== filter.index && !['job_started','job_finished','job_failed','job_stop_requested'].includes(event.type)) return;
   const entry = {时间:Number.isFinite(time) ? new Date(time).toISOString() : undefined, 批次:batch,
     事件:events.get(event.type) || '其他事件', 行号:validIndex(index) ? index+1 : undefined,
-    浏览器:event.rechargeType === 'bit' ? '比特' : /谷歌无痕/.test(message) ? '无痕' : '指纹浏览器',
+    浏览器:event.rechargeType === 'bit' ? '比特' : event.rechargeType === 'morelogin' ? 'MoreLogin' : /谷歌无痕/.test(message) ? '无痕' : '指纹浏览器',
     编号:serial(event.serialNumber ?? prefix?.[2]), 待核实:event.paymentReviewRequired === true || undefined};
   if (event.type === 'job_started') {
     const title = typeof event.historyTitle === 'string' ? event.historyTitle : '';

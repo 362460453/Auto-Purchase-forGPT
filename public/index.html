@@ -21,12 +21,18 @@
       <label for="task-mode-account">账号</label>
       <span class="task-mode-thumb" aria-hidden="true"></span>
     </fieldset>
+    <div class="choices shared-browser-choice">
+      <label>使用浏览器（充值、续费、账号共用）<select id="recharge-type">
+        <option value="ads" selected>AdsPower</option><option value="morelogin">MoreLogin</option>
+        <option value="bit">比特浏览器（仅充值页）</option><option value="google-incognito">谷歌无痕模式（仅充值页）</option>
+      </select></label>
+      <a id="download-template" href="#">下载通用模板</a>
+    </div>
     <section id="purchase-panel" class="panel">
       <div class="choices">
         <label class="file-control" for="csv-file">任务文件<input id="csv-file" type="file" accept=".csv,text/csv"></label>
-        <a id="download-template" href="#">下载模板</a>
+        <a id="download-incognito-template" href="#" hidden>下载无痕模板</a>
         <label class="concurrency" for="concurrency">并发数<input id="concurrency" type="number" min="1" max="10" value="1"></label>
-        <label>使用浏览器<select id="recharge-type"><option value="ads" selected>AdsPower</option><option value="bit">比特浏览器</option><option value="google-incognito">谷歌无痕模式</option></select></label>
         <label>个人版套餐<select id="product" disabled><option selected>Pro</option></select></label>
         <fieldset id="ads-plan-options"><legend>Pro 月费（美元）</legend><label><input type="radio" name="planAmount" value="100"> $100 / 月</label><label><input type="radio" name="planAmount" value="200" checked> $200 / 月</label><label><input type="radio" name="planAmount" value="500"> $500 / 月</label></fieldset>
         <fieldset id="incognito-plan-options" hidden><legend>倍率</legend><label><input type="radio" name="multiplier" value="20x" checked> 20 倍</label><label><input type="radio" name="multiplier" value="5x"> 5 倍</label></fieldset>
@@ -51,7 +57,7 @@
       <div id="activity" role="status"></div>
       <section class="activity"><div class="list-head"><h2>最近任务</h2><button id="refresh-history" type="button" class="secondary">刷新</button></div><div id="recent-jobs" class="recent-jobs">正在读取任务历史…</div></section>
     </section>
-    <footer id="purchase-footer">先选择浏览器，再下载对应模板。比特浏览器的 bitBrowserId 可填窗口 ID 或序号，留空则按邮箱匹配。</footer>
+    <footer id="purchase-footer">A 列填执行时所用浏览器的序号。比特浏览器也可填窗口 ID，或留空按邮箱匹配。</footer>
     <section id="renewal-panel" class="panel" aria-label="续费任务">
       <div class="choices">
         <label class="file-control" for="renewal-file">任务文件<input id="renewal-file" type="file" accept=".csv,text/csv"></label>
@@ -70,7 +76,7 @@
         <span id="renewal-status" role="status">尚未选择文件</span>
       </div>
       <div id="renewal-list" class="table-wrap scrollable" hidden>
-        <table><thead><tr><th>AdsPower 编号</th><th>邮箱</th><th>卡号</th><th>状态</th><th>详情</th><th>操作</th><th>截图</th><th>发票</th></tr></thead>
+        <table><thead><tr><th>浏览器序号</th><th>邮箱</th><th>卡号</th><th>状态</th><th>详情</th><th>操作</th><th>截图</th><th>发票</th></tr></thead>
           <tbody id="renewal-rows"></tbody>
         </table>
       </div>
@@ -82,14 +88,13 @@
     <section id="account-panel" class="panel" aria-label="账号登录">
       <div class="choices">
         <label class="file-control">账号文件<input id="account-file" type="file" accept=".xlsx,.csv"></label>
-        <button id="account-template" type="button" class="secondary">下载账号模板</button>
         <label class="concurrency" for="account-concurrency">并发数<input id="account-concurrency" type="number" min="1" max="10" step="1" value="1"></label>
       </div>
       <p id="account-filename" class="file-name" role="status">尚未选择文件</p>
-      <label class="account-paste">或从 Excel 粘贴 adsid
+      <label class="account-paste">或从 Excel 粘贴浏览器序号
         <textarea id="account-ids" rows="4" spellcheck="false" placeholder="每行一个编号"></textarea>
       </label>
-      <p class="dialog-note">粘贴后自动从 AdsPower 查找邮箱。文件导入时，密码、双重验证和快速接码仅显示填写状态。</p>
+      <p class="dialog-note">AdsPower 粘贴后查询邮箱，MoreLogin 执行时读取环境绑定的邮箱。文件导入时，密码、双重验证和快速接码仅显示填写状态。</p>
       <p class="dialog-note">请手动完成登录和验证。系统每秒检查一次首页左下角头像，连续确认三次后自动关闭对应窗口并标记完成。提前关窗会记为未通过。</p>
       <div id="account-error" role="alert" class="validation" hidden></div>
       <div class="main-actions">
@@ -99,8 +104,8 @@
       </div>
       <div class="table-wrap">
         <table aria-label="账号登录列表">
-          <thead><tr><th>行号</th><th>adsid</th><th>邮箱</th><th>gpt密码</th><th>gpt2fa</th><th>快速接码</th><th>执行状态</th><th>详情</th><th>操作</th></tr></thead>
-          <tbody id="account-rows"><tr><td colspan="9">粘贴 adsid，或上传账号文件。</td></tr></tbody>
+          <thead><tr><th>行号</th><th>浏览器序号</th><th>邮箱</th><th>gpt密码</th><th>gpt2fa</th><th>快速接码</th><th>执行状态</th><th>详情</th><th>操作</th></tr></thead>
+          <tbody id="account-rows"><tr><td colspan="9">粘贴浏览器序号，或上传账号文件。</td></tr></tbody>
         </table>
       </div>
     </section>
@@ -131,15 +136,31 @@
       </div>
     </form>
   </dialog>
-  <dialog id="settings-dialog">
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
     <form method="dialog" id="settings-form">
-      <div class="dialog-head"><h2>本地设置</h2><button type="submit" class="dialog-close" aria-label="关闭">×</button></div>
-      <label>AdsPower 本地接口地址<input id="adspower-api-base" type="url" placeholder="http://127.0.0.1:50325" required></label>
-      <label>AdsPower 接口密钥<input id="adspower-api-key" type="text" autocomplete="off" placeholder="请输入 AdsPower 接口密钥"></label>
-      <label>比特浏览器本地接口地址<input id="bitbrowser-api-base" type="url" placeholder="http://127.0.0.1:54345"></label>
-      <label>比特浏览器接口密钥<input id="bitbrowser-api-key" type="text" autocomplete="off" placeholder="填写 x-api-key 对应的值"></label>
-      <label>2FA 身份验证密码<input id="verification-password" type="text" autocomplete="off" maxlength="1024" placeholder="填写账号现有密码；留空则人工验证"></label>
-      <p class="dialog-note">浏览器配置和身份验证密码保存在当前浏览器。2FA 邮箱验证优先使用导入文件本行的 mailAccess。</p>
+      <div class="dialog-head"><h2 id="settings-title">本地设置</h2><button id="settings-close" type="button" class="dialog-close" aria-label="关闭">×</button></div>
+      <div class="settings-tabs" role="tablist" aria-label="设置分类">
+        <button type="button" role="tab" id="settings-tab-ads" data-settings-tab="ads" aria-controls="settings-ads" aria-selected="true">AdsPower</button>
+        <button type="button" role="tab" id="settings-tab-morelogin" data-settings-tab="morelogin" aria-controls="settings-morelogin" aria-selected="false" tabindex="-1">MoreLogin</button>
+        <button type="button" role="tab" id="settings-tab-bit" data-settings-tab="bit" aria-controls="settings-bit" aria-selected="false" tabindex="-1">比特浏览器</button>
+        <button type="button" role="tab" id="settings-tab-security" data-settings-tab="security" aria-controls="settings-security" aria-selected="false" tabindex="-1">身份验证</button>
+      </div>
+      <section class="settings-pane" id="settings-ads" role="tabpanel" aria-labelledby="settings-tab-ads">
+        <label>本地接口地址<input id="adspower-api-base" type="url" placeholder="http://127.0.0.1:50325" required></label>
+        <label>接口密钥<input id="adspower-api-key" type="text" autocomplete="off"></label>
+      </section>
+      <section class="settings-pane" id="settings-morelogin" role="tabpanel" aria-labelledby="settings-tab-morelogin" hidden>
+        <label>本地接口地址<input id="morelogin-api-base" type="url" placeholder="http://127.0.0.1:40000"></label>
+        <label>接口令牌<input id="morelogin-api-key" type="password" autocomplete="off" placeholder="未开启本地接口鉴权时留空"></label>
+      </section>
+      <section class="settings-pane" id="settings-bit" role="tabpanel" aria-labelledby="settings-tab-bit" hidden>
+        <label>本地接口地址<input id="bitbrowser-api-base" type="url" placeholder="http://127.0.0.1:54345"></label>
+        <label>接口密钥<input id="bitbrowser-api-key" type="text" autocomplete="off" placeholder="填写 x-api-key 对应的值"></label>
+      </section>
+      <section class="settings-pane" id="settings-security" role="tabpanel" aria-labelledby="settings-tab-security" hidden>
+        <label>2FA 身份验证密码<input id="verification-password" type="text" autocomplete="off" maxlength="1024" placeholder="填写账号现有密码；留空则人工验证"></label>
+        <p class="dialog-note">2FA 邮箱验证优先使用导入文件本行的 mailAccess。</p>
+      </section>
       <div class="dialog-actions"><button id="settings-cancel" type="button" class="secondary">取消</button><button type="submit">保存设置</button></div>
     </form>
   </dialog>

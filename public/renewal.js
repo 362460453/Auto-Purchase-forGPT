@@ -1,6 +1,7 @@
 import {parseCsv} from './csv.js';
 import {loadRecentHistory,rememberHistoryRows} from './task-history.js';
 import {buildRenewalResultsExcel} from './task-excel.js';
+import { BROWSER_SERIAL_COLUMN, browserConnection, browserSupportsAllPages, selectedBrowser, setBrowserSelectionBusy } from './browser-selection.js';
 
 const panel = document.querySelector('#renewal-panel');
 const get = selector => panel.querySelector(selector);
@@ -17,11 +18,12 @@ let reading = 0;
 let batch;
 let pending;
 let exporting = false;
+let fileBrowser;
 const displayedState = row => ['已完成', '付款待核实'].includes(row.renewalState) ? row.renewalState : row.state;
 
 const resumableStates = new Set(['待执行', '失败', '已取消']);
 const selectedOptions = () => options.filter(option => option.checked).map(option => option.value);
-const canStartBatch = selected => !batch?.running && !pending && Boolean(concurrency.value)
+const canStartBatch = selected => browserSupportsAllPages() && selectedBrowser() === fileBrowser && !batch?.running && !pending && Boolean(concurrency.value)
   && concurrency.validity.valid && selected.length > 0;
 // 已确认付款、无需续费和付款结果未确认的行保留原状态，避免再次提交支付。
 const canRenewRow = row => resumableStates.has(row.renewalState || '待执行');
@@ -29,7 +31,8 @@ const canResumeRow = (row, renewal) => renewal ? canRenewRow(row) : resumableSta
 
 function syncControls() {
   const running = Boolean(batch?.running || pending);
-  for (const control of [fileInput,concurrency,...options]) control.disabled = running;
+  setBrowserSelectionBusy('renewal',running);
+  for (const control of [fileInput,concurrency,...options]) control.disabled = running || !browserSupportsAllPages();
   const selected = selectedOptions();
   const renewal = selected.includes('renewal');
   start.disabled = !canStartBatch(selected) || !rows.some(row => !renewal || canRenewRow(row));
@@ -167,15 +170,28 @@ async function exportRenewals(selectedRows, single = false) {
 
 exportAll.addEventListener('click', () => exportRenewals(rows));
 
+document.querySelector('#recharge-type')?.addEventListener('change',()=>{
+  reading++;
+  if (!browserSupportsAllPages()) status.textContent='续费请选择 AdsPower 或 MoreLogin';
+  else if (rows.length && selectedBrowser() !== fileBrowser) status.textContent='浏览器已切换，请重新导入对应的续费文件';
+  else status.textContent=rows.length ? `已导入 ${rows.length} 条` : '尚未选择文件';
+  renderRows();
+});
+
 fileInput.addEventListener('change',async ()=>{
   const file=fileInput.files[0];
   fileInput.value='';
-  if(!file)return;
+  if(!file || !browserSupportsAllPages())return;
+  const fileType=selectedBrowser();
   const request=++reading;
   try {
     const records=parseCsv(await file.text());
     if(request!==reading || batch?.running || pending)return;
-    const header=records.shift()||[];
+    const header=(records.shift()||[]).map((value,index)=>index===0?value.replace(/^\uFEFF/,''):value);
+    const serialHeaders = fileType === 'morelogin' ? [BROWSER_SERIAL_COLUMN,'moreLoginSerialNumber'] : [BROWSER_SERIAL_COLUMN,'adsPowerSerialNumber'];
+    const serialIndexes = header.flatMap((value,index)=>serialHeaders.includes(value)?[index]:[]);
+    if(serialIndexes.length!==1) throw new Error('请核对浏览器序号列，使用当前浏览器对应的序号');
+    header[serialIndexes[0]]='adsPowerSerialNumber';
     const fields=['adsPowerSerialNumber','email','cardNumber','expires_at','cvv'];
     if(fields.slice(0,2).some(field=>header.filter(value=>value===field).length!==1)
       || fields.slice(2).some(field=>header.filter(value=>value===field).length>1)) throw new Error('请核对 CSV 表头和重复列');
@@ -183,9 +199,10 @@ fileInput.addEventListener('change',async ()=>{
     const indexes=fields.map(field=>header.indexOf(field));
     rows=records.map((values,index)=>({
       ...Object.fromEntries(fields.map((field,i)=>[field,values[indexes[i]]||''])),
-      __uiIndex:index,state:'待执行',detail:'',
+      __uiIndex:index,rechargeType:fileType,state:'待执行',detail:'',
     }));
     batch=null;
+    fileBrowser=fileType;
     status.textContent=`${file.name} · ${rows.length} 条`;
   } catch(error) {
     if(request!==reading || batch?.running || pending)return;
@@ -218,7 +235,7 @@ function handleEvent(payload) {
       row.finishedAt = payload.timestamp;
       row.subscriptionType = payload.subscriptionType;
     }
-    if(payload.message) row.detail=payload.message.replace(/^第 \d+ 条 \/ AdsPower [^：]+：/,'');
+    if(payload.message) row.detail=payload.message.replace(/^第 \d+ 条 \/ (?:AdsPower|MoreLogin) [^：]+：/,'');
     if (payload.screenshotUrl) row.screenshotUrl = payload.screenshotUrl;
     for (const key of ['screenshotStatus', 'screenshotError', 'invoiceStatus', 'invoiceError']) {
       if (payload[key] !== undefined) row[key] = payload[key];
@@ -254,23 +271,25 @@ async function startBatch(candidates, resume = false) {
   const selected = selectedOptions();
   if (!canStartBatch(selected)) return;
   const renewal = selected.includes('renewal');
+  const rechargeType=fileBrowser;
   const taskRows = candidates.filter(row => rows[row.__uiIndex] === row
     && (resume ? canResumeRow(row, renewal) : !renewal || canRenewRow(row)));
   if (!taskRows.length) return;
   // 子批次复用导入时绑定的账号和卡资料，事件与历史按原行号回填。
   const submitted = taskRows.map(({adsPowerSerialNumber,email,cardNumber,expires_at,cvv,__uiIndex}) => ({
-    adsPowerSerialNumber, email, __uiIndex, ...(renewal ? {cardNumber,expires_at,cvv} : {}),
+    [BROWSER_SERIAL_COLUMN]:adsPowerSerialNumber, email, __uiIndex, ...(renewal ? {cardNumber,expires_at,cvv} : {}),
   }));
   pending = [];
   renderRows();
   try {
-    const {apiBase,apiKey}=JSON.parse(localStorage.getItem('gpt-upgrade-settings')||'{}');
+    const settings=JSON.parse(localStorage.getItem('gpt-upgrade-settings')||'{}');
+    const connection=browserConnection(rechargeType,settings);
     const response=await fetch('/api/renewals',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({rows:submitted,options:selected,concurrency:Number(concurrency.value),apiBase,apiKey})});
+      body:JSON.stringify({rows:submitted,options:selected,concurrency:Number(concurrency.value),rechargeType,...connection})});
     const data=await response.json();
     if(!response.ok)throw new Error(data.error||'续费任务未启动');
     batch = {...data, running:true, renewal, indexes:new Set(submitted.map(row => row.__uiIndex))};
-    rememberHistoryRows(batch.jobId, submitted);
+    rememberHistoryRows(batch.jobId, taskRows);
     for (const row of taskRows) {
       Object.assign(row, {state:'待执行', running:false, stopRequested:false, detail:'', additionalOptions:selected});
       if (row.renewalState !== '已完成') row.finishedAt = '';

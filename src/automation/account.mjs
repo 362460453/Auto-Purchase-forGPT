@@ -1,5 +1,6 @@
 import {setTimeout as wait} from 'node:timers/promises';
 import {startAdsPowerProfile,stopAdsPowerProfile} from './adspower.mjs';
+import {getMoreLoginActivePort, moreLoginConnection, readMoreLoginEmail, startMoreLoginProfile, stopMoreLoginProfile, validMoreLoginSerial} from './morelogin.mjs';
 import {loginStateKind} from './login-state.mjs';
 
 // 本机调试端口只能服务一条账号任务，接口返回相同端口时停止后来的任务。
@@ -22,6 +23,8 @@ const validSerial = value=>typeof value === 'string' && /^[1-9]\d{0,9}$/.test(va
 const validEmail = value=>typeof value === 'string' && value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 
 function accountConnection(input) {
+  if (input.rechargeType === 'morelogin') return {...moreLoginConnection(input),rechargeType:'morelogin'};
+  if (input.rechargeType !== undefined && input.rechargeType !== 'ads') throw new Error('不支持此浏览器');
   const apiBase = input.apiBase || process.env.ADSPOWER_API_BASE || 'http://127.0.0.1:50325';
   if (typeof apiBase !== 'string' || !/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?\/?$/.test(apiBase)) throw new Error('接口地址无效');
   return {apiBase:new URL(apiBase).origin,apiKey:input.apiKey || process.env.ADSPOWER_API_KEY || ''};
@@ -29,7 +32,7 @@ function accountConnection(input) {
 
 export function accountConfig(input) {
   const serialNumber = input?.serialNumber;
-  if (!validSerial(serialNumber)) throw new Error('编号无效');
+  if (!(input.rechargeType === 'morelogin' ? validMoreLoginSerial : validSerial)(serialNumber)) throw new Error('编号无效');
   const email = input.email;
   if (email !== undefined && !validEmail(email)) throw new Error('邮箱格式无效');
   return {serialNumber,email,...accountConnection(input)};
@@ -82,7 +85,9 @@ export async function handleAccountLookup({request,response,parseBody,send}) {
   }
 }
 
-async function activePort({serialNumber,apiBase,apiKey,signal}) {
+async function activePort(options) {
+  if (options.rechargeType === 'morelogin') return getMoreLoginActivePort(options);
+  const {serialNumber,apiBase,apiKey,signal} = options;
   const response = await fetch(apiBase + '/api/v1/browser/active?serial_number=' + serialNumber, {
     headers:apiKey ? {Authorization:'Bearer ' + apiKey} : {}, signal, redirect:'error',
   });
@@ -342,9 +347,27 @@ export async function openAccount(config, browser, report, signal, onWindow = ()
   const options = {...config,signal};
   let page, occupiedPort;
   try {
-    let port = await activePort(options);
-    onWindow();
-    if (!port) {
+    let port;
+    if (config.rechargeType === 'morelogin') {
+      // MoreLogin 启停支持序号，查询本机状态需要启动响应里的环境 ID。
+      failure = 'MoreLogin 启动失败，请核对序号、令牌和客户端';
+      const started = await startMoreLoginProfile(options);
+      options.profileId = config.profileId = started.profileId;
+      onWindow();
+      port = started.debugPort;
+      failure = 'MoreLogin 环境的已保存账号无法核对';
+      const email = await readMoreLoginEmail(options);
+      const mismatch = config.email && email && config.email.toLowerCase() !== email.toLowerCase();
+      if (mismatch || (!config.email && !email)) {
+        await stopMoreLoginProfile(options);
+        return email ? 'MoreLogin 环境的邮箱与导入行不一致' : '该 MoreLogin 环境尚未保存邮箱，请使用文件导入';
+      }
+      config.email ||= email;
+    } else {
+      port = await activePort(options);
+      onWindow();
+    }
+    if (!port && config.rechargeType !== 'morelogin') {
       failure = '浏览器启动请求失败';
       // 账号任务保留环境自带的检测页，地址和端口由客户端按当前环境生成。
       let started;
@@ -412,7 +435,7 @@ async function confirmAccount(config, {port,endpoint}, browser, signal, report) 
     if (await activePort(options) !== port) return '窗口已关闭或变更，未能确认原窗口';
     signal.throwIfAborted();
     report('closing','已确认首页头像，正在关闭对应窗口');
-    const requested = await stopAdsPowerProfile(options);
+    const requested = await (config.rechargeType === 'morelogin' ? stopMoreLoginProfile : stopAdsPowerProfile)(options);
     if (!requested) report('manual','已确认登录，自动关闭请求失败，请手动关闭该窗口');
     return await waitForAccountClose(options,port,report,wait,requested);
   } catch { return '未能确认登录和关窗，请核对窗口状态'; }
@@ -465,13 +488,15 @@ export async function handleAccount({request,response,parseBody,send,busyProfile
         return send(response,400,{error:'账号任务需包含 1 到 100 行'});
       const connection = accountConnection(input);
       configs = input.rows.map(({serialNumber,email})=>{
-        if (!validSerial(serialNumber) || !validEmail(email)) throw new Error();
+        const moreLogin = connection.rechargeType === 'morelogin';
+        if (!(moreLogin ? validMoreLoginSerial : validSerial)(serialNumber)
+          || !(moreLogin && email === undefined) && !validEmail(email)) throw new Error();
         return {serialNumber,email,...connection};
       });
     } else configs = [accountConfig(input)]; // 兼容未刷新页面的单行请求。
   } catch { return send(response,400,{error:'请检查编号、邮箱和本机接口地址'}); }
 
-  const keys = configs.map(config=>'ads:' + config.serialNumber);
+  const keys = configs.map(config=>(config.rechargeType || 'ads') + ':' + config.serialNumber);
   if (new Set(keys).size !== keys.length) return send(response,400,{error:'同一批次请勿重复提交编号'});
   if (keys.some(key=>busyProfiles.has(key))) return send(response,409,{error:'所选窗口正在执行其他任务'});
   const slots = Math.min(configs.length,concurrency);

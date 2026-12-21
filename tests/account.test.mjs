@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {buildAccountTemplate,readAccountFile,parseAccountIds,runAccountQueue} from '../public/account.js';
+import {readFile} from 'node:fs/promises';
+import {readAccountFile,parseAccountIds,runAccountQueue} from '../public/account.js';
 import {accountConfig,accountTarget,monitorAccount,openAccount,handleAccount,submitAccountEmail,waitForAccountClose,findAccountRows} from '../src/automation/account.mjs';
 import {accountBrowser} from '../src/automation/gpt-upgrade.mjs';
 
@@ -55,14 +56,18 @@ test('账号文件保留非连续编号和原行序，密码、双重验证和�
     [Array.from({length:101},(_,i)=>`${i+1},a@example.invalid,,,`).join('\n'),/100 个窗口/],
   ]) await assert.rejects(readAccountFile(csvFile(header+'\n'+data)),message);
   await assert.rejects(readAccountFile(csvFile('adsPowerSerialNumber\n2')), /表头不匹配/);
+  const universal = await readFile(new URL('../gpt-upgrade-template.csv',import.meta.url),'utf8');
+  for (const type of ['ads','morelogin']) {
+    assert.deepEqual(await readAccountFile(csvFile(universal),undefined,type),[
+      {serial:'10001',email:'name@example.com',hasPassword:false,hasTwoFactor:false,hasQuickCode:false},
+    ]);
+  }
 });
 
-test('下载的 Excel 账号模板可直接填表并按工作表顺序导入',async()=>{
+test('既有五列 Excel 账号文件按工作表顺序导入',async()=>{
   const workbook = new globalThis.ExcelJS.Workbook();
-  await workbook.xlsx.load(await buildAccountTemplate());
-  const first = workbook.getWorksheet('账号');
-  assert.equal(first.getRow(1).values.slice(1).join(','),header);
-  assert.equal(workbook.getWorksheet('账号').getColumn(4).numFmt,'@');
+  const first = workbook.addWorksheet('账号');
+  first.addRow(header.split(','));
   first.addRow([70,'one@example.invalid','示例']);
   const second = workbook.addWorksheet('另一页');
   second.addRow(header.split(','));

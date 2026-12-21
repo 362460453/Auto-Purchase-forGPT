@@ -6,6 +6,7 @@ import {extname, isAbsolute, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {handleAccount,handleAccountLookup} from './src/automation/account.mjs';
 import {accountBrowser, runUpgradeJob, runAdditionalJob, runAdditionalBatch, runRenewalBatch} from './src/automation/gpt-upgrade.mjs';
+import {moreLoginConnection, validMoreLoginSerial} from './src/automation/morelogin.mjs';
 import {resolveBitBrowserWindowIds} from './src/automation/bitbrowser.mjs';
 import {resolveProSelection} from './src/automation/pro-plans.mjs';
 import {resolveAdditionalOptions} from './src/automation/post-purchase.mjs';
@@ -53,7 +54,7 @@ function persistedEvent(payload) {
     jobId: payload.jobId,
     index: Number.isInteger(payload.index) ? payload.index : undefined,
     message: payload.message,
-    ...(payload.rechargeType === 'bit' ? {rechargeType:'bit'} : {}),
+    ...(['bit','morelogin'].includes(payload.rechargeType) ? {rechargeType:payload.rechargeType} : {}),
     ...(payload.taskMode === 'renewal' ? {taskMode:'renewal'} : {}),
   };
   if (payload.type === 'row_payment_confirmed' || payload.paymentReviewRequired) {
@@ -230,7 +231,12 @@ async function handleRequest(request, response) {
   }
   if (request.method === 'POST' && request.url === '/api/renewals') {
     try {
-      const {rows:inputRows, options, concurrency=1, apiBase, apiKey} = await parseBody(request);
+      const {rows:inputRows, options, concurrency=1, apiBase, apiKey, rechargeType='ads'} = await parseBody(request);
+      if (!['ads','morelogin'].includes(rechargeType)) throw new Error('续费请选择 AdsPower 或 MoreLogin');
+      const moreLogin = rechargeType === 'morelogin';
+      const field = moreLogin ? 'moreLoginSerialNumber' : 'adsPowerSerialNumber';
+      const connection = moreLogin ? moreLoginConnection({apiBase,apiKey})
+        : {apiBase:apiBase||process.env.ADSPOWER_API_BASE,apiKey:apiKey||process.env.ADSPOWER_API_KEY};
       if (!Array.isArray(inputRows) || !inputRows.length || inputRows.length>100) throw new Error('请导入 1–100 条续费任务');
       if (!Array.isArray(options) || !options.length || options.some(option=>!['renewal','screenshot','invoice'].includes(option))) {
         throw new Error('请选择续费、截图或下载发票');
@@ -239,9 +245,10 @@ async function handleRequest(request, response) {
       const renewal = options.includes('renewal');
       const additionalOptions = resolveAdditionalOptions(options.filter(option=>option!=='renewal'));
       const rows = inputRows.map((source,index)=>{
-        const row = {adsPowerSerialNumber:String(source?.adsPowerSerialNumber??'').trim(),email:String(source?.email??'').trim(),__uiIndex:source?.__uiIndex ?? index};
-        if (!/^\d+$/.test(row.adsPowerSerialNumber) || !/^[^\s@]+@[^\s@]+$/.test(row.email)) {
-          throw new Error(`第 ${index+1} 条任务的 AdsPower 编号或邮箱不正确`);
+        const row = {[field]:String(source?.[field] ?? source?.browserSerialNumber ?? '').trim(),email:String(source?.email??'').trim(),__uiIndex:source?.__uiIndex ?? index};
+        const validSerial = moreLogin ? validMoreLoginSerial(row[field]) : /^\d+$/.test(row[field]);
+        if (!validSerial || !/^[^\s@]+@[^\s@]+$/.test(row.email)) {
+          throw new Error(`第 ${index+1} 条任务的 ${moreLogin ? 'MoreLogin 序号' : 'AdsPower 编号'}或邮箱不正确`);
         }
         if (renewal) for (const field of ['cardNumber','expires_at','cvv']) row[field]=String(source[field]??'');
         return row;
@@ -250,13 +257,12 @@ async function handleRequest(request, response) {
       if (indexes.some(index => !Number.isInteger(index) || index < 0 || index >= 100) || new Set(indexes).size !== indexes.length) {
         throw new Error('任务行号无效或重复');
       }
-      const keys = rows.map(row=>`ads:${row.adsPowerSerialNumber}`);
-      if (new Set(keys).size !== keys.length) throw new Error('同一批次不能重复使用同一个 AdsPower 编号');
-      const batch = beginJob(keys,{taskMode:'renewal'});
-      const historyRows = rows.map(row => ({index:row.__uiIndex, serial:row.adsPowerSerialNumber}));
+      const keys = rows.map(row=>`${rechargeType}:${row[field]}`);
+      if (new Set(keys).size !== keys.length) throw new Error(`同一批次不能重复使用同一个 ${moreLogin ? 'MoreLogin 序号' : 'AdsPower 编号'}`);
+      const batch = beginJob(keys,{taskMode:'renewal',...(moreLogin ? {rechargeType} : {})});
+      const historyRows = rows.map(row => ({index:row.__uiIndex, serial:row[field]}));
       batch.onEvent({type:'job_started',historyRows,historyTitle:'续费任务',message:`续费任务已启动：${rows.length} 条，并发 ${concurrency}`});
-      batch.track(runRenewalBatch({rows,renewal,additionalOptions,concurrency,...batch,
-        apiBase:apiBase||process.env.ADSPOWER_API_BASE,apiKey:apiKey||process.env.ADSPOWER_API_KEY}));
+      batch.track(runRenewalBatch({rows,renewal,additionalOptions,concurrency,rechargeType,...batch,...connection}));
       send(response,202,{jobId:batch.jobId,resultToken:batch.resultToken});
     } catch (error) { send(response,400,{error:error.message}); }
     return;
@@ -269,10 +275,11 @@ async function handleRequest(request, response) {
       }
       const additional = request.url.endsWith('/additional');
       const rechargeType = input.rechargeType ?? 'ads';
-      if (!['ads', 'bit', 'google-incognito'].includes(rechargeType)) throw new Error('请选择支持的浏览器');
+      if (!['ads', 'bit', 'morelogin', 'google-incognito'].includes(rechargeType)) throw new Error('请选择支持的浏览器');
       const bitMode = rechargeType === 'bit';
-      const profileField = bitMode ? 'bitBrowserId' : 'adsPowerSerialNumber';
-      const browserEvent = bitMode ? {rechargeType} : {};
+      const moreLogin = rechargeType === 'morelogin';
+      const profileField = bitMode ? 'bitBrowserId' : moreLogin ? 'moreLoginSerialNumber' : 'adsPowerSerialNumber';
+      const browserEvent = bitMode || moreLogin ? {rechargeType} : {};
       if(input.purchase!==undefined&&typeof input.purchase!=='boolean')throw new Error('充值选项必须是布尔值');
       const purchase=!additional&&input.purchase!==false;
       if (!purchase && rechargeType === 'google-incognito') throw new Error('仅指纹浏览器支持独立附加任务');
@@ -308,13 +315,16 @@ async function handleRequest(request, response) {
         if(!additional)input.rows=taskRows.map((row,index)=>({[profileField]:row[profileField],email:row.email,__uiIndex:row.__uiIndex??index,
           ...(options.includes('2fa')&&row.mailAccess?{mailAccess:row.mailAccess}:{})}));
       }
-      const references = rechargeType !== 'google-incognito' ? taskRows.map(row => String(row[profileField] || '').trim()) : [];
+      const references = rechargeType !== 'google-incognito' ? taskRows.map(row => String(row[profileField] ?? row.browserSerialNumber ?? '').trim()) : [];
       if (bitMode && references.some(id => id && !/^[A-Za-z0-9_-]+$/.test(id))) throw new Error('比特浏览器窗口 ID 或序号格式无效，请核对 bitBrowserId 列');
-      if (!bitMode && references.some(reference => !reference)) throw new Error('AdsPower 编号不能为空');
-      const apiBase = input.apiBase || (bitMode ? process.env.BITBROWSER_API_BASE : process.env.ADSPOWER_API_BASE);
-      const apiKey = input.apiKey || (bitMode ? process.env.BITBROWSER_API_KEY : process.env.ADSPOWER_API_KEY);
+      if (moreLogin && references.some(reference => !validMoreLoginSerial(reference))) throw new Error('请填写 MoreLogin 列表中的数字序号');
+      if (!bitMode && !moreLogin && references.some(reference => !reference)) throw new Error('AdsPower 编号不能为空');
+      const {apiBase,apiKey} = moreLogin ? moreLoginConnection(input) : {
+        apiBase:input.apiBase || (bitMode ? process.env.BITBROWSER_API_BASE : process.env.ADSPOWER_API_BASE),
+        apiKey:input.apiKey || (bitMode ? process.env.BITBROWSER_API_KEY : process.env.ADSPOWER_API_KEY),
+      };
       const serials = bitMode ? await resolveBitBrowserWindowIds(references, {apiBase, apiKey}, taskRows.map(row => row.email)) : references;
-      if (bitMode) {
+      if (bitMode || moreLogin || taskRows.some(row=>row.browserSerialNumber !== undefined)) {
         // 序号、账号邮箱或完整 ID 可能指向同一个窗口，启停和互斥统一使用解析后的 ID。
         if (additional) input.row = {...input.row, [profileField]:serials[0]};
         else input.rows = input.rows.map((row, index) => ({...row, [profileField]:serials[index]}));

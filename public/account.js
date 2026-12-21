@@ -1,11 +1,12 @@
 import {parseCsv} from './csv.js';
-import {EXCEL_MIME} from './task-excel.js';
+import { BROWSER_SERIAL_COLUMN, browserConnection, browserSupportsAllPages, selectedBrowser, setBrowserSelectionBusy } from './browser-selection.js';
+import './vendor/exceljs-4.4.0.min.js';
 
-const columns = ['adsid', '邮箱', 'gpt密码', 'gpt2fa', '快速接码'];
+const columns = [BROWSER_SERIAL_COLUMN.toLowerCase(), 'email', 'gpt密码', 'gpt2fa', '快速接码'];
 
 export function parseAccountIds(text) {
   const lines = text.split(/\r\n?|\n/).map((value,index)=>({value:value.trim(),line:index+1})).filter(({value})=>value);
-  if (/^adsid$/i.test(lines[0]?.value || '')) lines.shift();
+  if (/^(adsid|browserSerialNumber|浏览器序号)$/i.test(lines[0]?.value || '')) lines.shift();
   const ids = new Set();
   for (const {value,line} of lines) {
     if (!/^[1-9]\d{0,9}$/.test(value)) throw new Error(`第 ${line} 行的 adsid 必须是单个数字编号`);
@@ -37,23 +38,34 @@ async function readAccountSheets(file, ExcelJS) {
   });
 }
 
-export async function readAccountFile(file, ExcelJS = globalThis.ExcelJS) {
+export async function readAccountFile(file, ExcelJS = globalThis.ExcelJS, type = 'ads') {
   const accounts = [];
   const serials = new Set();
   for (const {label,records} of await readAccountSheets(file,ExcelJS)) {
     if (!records.length) continue;
     const [header,...data] = records;
-    const names = header.values.map(value=>value.toLowerCase());
-    if (names.filter(Boolean).length !== columns.length || !columns.every(name=>names.includes(name))) {
-      throw new Error(`${label}的表头不匹配，请使用账号模板的五列`);
+    const rawNames = header.values.map(value=>value.toLowerCase());
+    const legacy = rawNames.includes('adsid');
+    if (type === 'morelogin' && legacy) {
+      throw new Error('MoreLogin 请使用浏览器序号列，避免误用 AdsPower 编号');
+    }
+    const serialAlias = type === 'morelogin' ? 'moreloginserialnumber' : 'adsid';
+    const names = rawNames.map(name=>{
+      if (name === serialAlias || name === '浏览器序号') return columns[0];
+      return name === '邮箱' ? 'email' : name;
+    });
+    if (columns.slice(0,2).some(name=>names.filter(value=>value===name).length!==1) ||
+        columns.slice(2).some(name=>names.filter(value=>value===name).length>1)) {
+      throw new Error(`${label}的表头不匹配，请核对浏览器序号和邮箱列`);
     }
     const indexes = columns.map(name=>names.indexOf(name));
+    const serialLabel = legacy ? 'adsid' : '浏览器序号';
     for (const {values,number} of data) {
       const location = `${label}第 ${number} 行`;
       const [serial,email,password,twoFactor,quickCode] = indexes.map(index=>values[index] || '');
-      if (!/^[1-9]\d{0,9}$/.test(serial)) throw new Error(`${location}的 adsid 必须是单个有效编号`);
+      if (!/^[1-9]\d{0,9}$/.test(serial)) throw new Error(`${location}的 ${serialLabel} 必须是单个有效编号`);
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error(`${location}的邮箱格式有误`);
-      if (serials.has(serial)) throw new Error(`${location}的 adsid 重复，请核对`);
+      if (serials.has(serial)) throw new Error(`${location}的 ${serialLabel} 重复，请核对`);
       if (accounts.length === 100) throw new Error('一次最多导入 100 个窗口');
       serials.add(serial);
       // 账号资料在本机解析，后三列只保留有无，不保留原值。
@@ -64,22 +76,13 @@ export async function readAccountFile(file, ExcelJS = globalThis.ExcelJS) {
   return accounts;
 }
 
-export async function buildAccountTemplate(ExcelJS = globalThis.ExcelJS) {
-  const workbook = new ExcelJS.Workbook();
-  const sheet = workbook.addWorksheet('账号');
-  sheet.columns = columns.map((header,index)=>({
-    header,width:index === 1 ? 32 : 18,style:{numFmt:'@'},
-  }));
-  return workbook.xlsx.writeBuffer();
-}
-
-export async function runAccountQueue(pending,concurrency,{apiBase,apiKey},signal,refresh=()=>{}) {
+export async function runAccountQueue(pending,concurrency,{apiBase,apiKey,rechargeType},signal,refresh=()=>{}) {
   // 整批只发送一次，索引按实际提交的行快照映射，不能使用完成顺序或原表格行号。
   const rows = pending.map(({serial:serialNumber,email})=>({serialNumber,email}));
   const unfinished = new Set(pending.keys());
   try {
     const response = await fetch('/api/accounts/open',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({rows,concurrency,apiBase,apiKey}),signal});
+      body:JSON.stringify({rows,concurrency,apiBase,apiKey,rechargeType}),signal});
     if (!response.ok) return (await response.json()).error || '无法启动账号任务';
     let buffer = '';
     for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
@@ -107,14 +110,15 @@ function setupAccounts() {
   const labels = {pending:'待执行',opening:'打开中',waiting:'等待确认',verifying:'等待人工验证',closing:'正在关闭',manual:'等待手动关闭',failed:'未通过',
     completed:'已完成',stopped:'已停止',unavailable:'无法执行'};
   const isComplete = row=>row.status === 'completed';
-  const canRun = row=>Boolean(row.email) && ['pending','failed','stopped'].includes(row.status);
-  let rows = [], controller, importing = false, lookupTimer, lookup;
+  const canRun = row=>browserSupportsAllPages() && fileBrowser === selectedBrowser() && Boolean(row.email || row.lookupOnStart) && ['pending','failed','stopped'].includes(row.status);
+  let rows = [], controller, importing = false, lookupTimer, lookup, fileBrowser = selectedBrowser();
   function refresh() {
     const done = rows.filter(isComplete).length;
     get('summary').textContent = '已完成 ' + done + ' / ' + rows.length;
     const busy = importing || Boolean(controller) || Boolean(lookup);
-    get('file').disabled = busy;
-    get('ids').disabled = importing || Boolean(controller);
+    setBrowserSelectionBusy('account',busy);
+    get('file').disabled = busy || !browserSupportsAllPages();
+    get('ids').disabled = importing || Boolean(controller) || !browserSupportsAllPages();
     get('concurrency').disabled = busy;
     const lastRunnable = rows.findLastIndex(canRun);
     rows.forEach((row,index)=>{
@@ -132,12 +136,12 @@ function setupAccounts() {
     const body = get('rows');
     body.replaceChildren();
     body.closest('.table-wrap').classList.toggle('scrollable',accounts.length>10);
-    rows = accounts.map(({serial,email,hasPassword,hasTwoFactor,hasQuickCode,lookupError},index)=>{
+    rows = accounts.map(({serial,email,hasPassword,hasTwoFactor,hasQuickCode,lookupError,lookupOnStart},index)=>{
       const tr = body.insertRow();
       tr.insertCell().textContent = index+1;
       tr.insertCell().textContent = serial;
       const emailCell = tr.insertCell();
-      emailCell.textContent = email || '—';
+      emailCell.textContent = email || (lookupOnStart ? '启动时读取' : '—');
       if (email) emailCell.title = email;
       for (const provided of [hasPassword,hasTwoFactor,hasQuickCode]) {
         tr.insertCell().textContent = provided === undefined ? '—' : provided ? '已填写' : '未填写';
@@ -155,7 +159,7 @@ function setupAccounts() {
       const actions = tr.insertCell();
       actions.className = 'row-actions';
       actions.append(button,continueButton);
-      const row = {serial,email,button,continueButton,update(status,message) {
+      const row = {serial,email,lookupOnStart,button,continueButton,update(status,message) {
         row.status = state.dataset.status = status;
         state.textContent = labels[status];
         detail.textContent = message;
@@ -170,7 +174,7 @@ function setupAccounts() {
     return JSON.parse(localStorage.getItem('gpt-upgrade-settings') || '{}');
   }
   async function run(queue, concurrency=1) {
-    if (controller || importing || lookup) return;
+    if (controller || importing || lookup || !browserSupportsAllPages() || fileBrowser !== selectedBrowser()) return;
     let settings;
     try { settings = readSettings(); }
     catch { showError('无法读取指纹浏览器设置，请重新保存设置'); return; }
@@ -181,34 +185,23 @@ function setupAccounts() {
     const {signal} = controller;
     refresh();
     try {
-      const error = await runAccountQueue(pending,concurrency,settings,signal,refresh);
+      const error = await runAccountQueue(pending,concurrency,{...browserConnection(fileBrowser,settings),rechargeType:fileBrowser},signal,refresh);
       if (error) showError(error);
     }
     finally { controller = null; refresh(); }
   }
-  get('template').onclick = async ()=>{
-    const button = get('template');
-    button.disabled = true;
-    try {
-      const buffer = await buildAccountTemplate();
-      const url = URL.createObjectURL(new Blob([buffer],{type:EXCEL_MIME}));
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = '账号导入模板.xlsx';
-      link.click();
-      setTimeout(()=>URL.revokeObjectURL(url),1000);
-    } catch { showError('生成账号模板失败，请刷新后重试'); }
-    finally { button.disabled = false; }
-  };
   get('file').onchange = async event=>{
     const file = event.target.files[0];
-    if (!file) return;
+    if (!file || !browserSupportsAllPages()) return;
     event.target.value = '';
     get('error').hidden = true;
     importing = true;
     refresh();
     try {
-      load(await readAccountFile(file));
+      const type=selectedBrowser();
+      const imported=await readAccountFile(file,globalThis.ExcelJS,type);
+      fileBrowser=type;
+      load(imported);
       get('ids').value = '';
       get('filename').textContent = file.name;
     } catch (error) { showError(error.message || '读取账号文件失败'); }
@@ -227,7 +220,14 @@ function setupAccounts() {
       try { serials = parseAccountIds(value); }
       catch (error) { showError(error.message); }
     }
-    if (!serials) { refresh(); return; }
+    if (!serials || !browserSupportsAllPages()) { refresh(); return; }
+    fileBrowser=selectedBrowser();
+    if (fileBrowser === 'morelogin') {
+      load(serials.map(serial=>({serial,lookupOnStart:true})));
+      get('filename').textContent = `已准备 ${serials.length} 个 MoreLogin 序号，启动时读取绑定的邮箱`;
+      refresh();
+      return;
+    }
     const request = new AbortController();
     lookup = request;
     get('filename').textContent = '正在按编号查询 AdsPower 环境…';
@@ -268,6 +268,12 @@ function setupAccounts() {
   }
   get('run').onclick = ()=>runFrom(0);
   get('stop').onclick = ()=>controller?.abort();
+  document.querySelector?.('#recharge-type')?.addEventListener('change',()=>{
+    if (!browserSupportsAllPages()) get('filename').textContent='账号页请选择 AdsPower 或 MoreLogin';
+    else if (rows.length && fileBrowser !== selectedBrowser()) get('filename').textContent='浏览器已切换，请重新粘贴序号或导入文件';
+    else if (!rows.length) get('filename').textContent='尚未选择文件';
+    refresh();
+  });
 }
 
 if (typeof document !== 'undefined') setupAccounts();

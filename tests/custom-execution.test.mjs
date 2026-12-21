@@ -1,3 +1,4 @@
+import {moreLoginConnection,validMoreLoginSerial} from '../src/automation/morelogin.mjs';
 import {createTaskHistory} from '../src/task-history.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -52,7 +53,7 @@ test('批量附加任务可终止本行并继续下一行，停止排队不会�
 
 test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加不要求付款记录、不接收卡资料',async()=>{
  let server=(await readFile(new URL('../server.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'').replace("fileURLToPath(new URL('.', import.meta.url))","'/tmp/fixture'");
- const calls=[];const c=vm.createContext({...path,createTaskHistory,createPaidProfiles,createJobResults,resolveProSelection,resolveAdditionalOptions,process:{env:{},on(){}},crypto:{randomUUID},readdir:async()=>[],mkdir:async()=>{},appendFile:async()=>{},http:{createServer:()=>({listen(){}})},console,
+ const calls=[];const c=vm.createContext({...path,moreLoginConnection,validMoreLoginSerial,createTaskHistory,createPaidProfiles,createJobResults,resolveProSelection,resolveAdditionalOptions,process:{env:{},on(){}},crypto:{randomUUID},readdir:async()=>[],mkdir:async()=>{},appendFile:async()=>{},http:{createServer:()=>({listen(){}})},console,
   resolveBitBrowserWindowIds:async (ids,{apiBase,apiKey},emails)=>{
     assert.equal(apiBase,'http://127.0.0.1:54345');assert.equal(apiKey,'fixture-bit');
     return ids.map((id,index)=>{
@@ -150,6 +151,15 @@ test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加
  assert.equal((await request({...check,purchase:false})).code,202);
  assert.equal(calls.at(-1).kind,'additional');
  assert.deepEqual(Object.keys(calls.at(-1).input.rows[0]),['adsPowerSerialNumber','email','__uiIndex']);
+ const more = {rechargeType:'morelogin',rows:[{browserSerialNumber:'7',email:'fixture@example.invalid'}]};
+ assert.equal((await request({...more,purchase:true,additionalOptions:[]})).code,202);
+ assert.equal(calls.at(-1).input.rows[0].moreLoginSerialNumber,'7');
+ assert.equal(calls.at(-1).input.apiBase,'http://127.0.0.1:40000');
+ assert.equal((await request({...more,purchase:false,additionalOptions:['accountCheck']})).code,202);
+ assert.equal(calls.at(-1).input.rows[0].moreLoginSerialNumber,'7');
+ assert.equal((await request({...more,options:['renewal']},'/api/renewals')).code,202);
+ assert.equal(calls.at(-1).input.rows[0].moreLoginSerialNumber,'7');
+ assert.equal((await request({...more,rows:[{browserSerialNumber:'9999999999999999999',email:'fixture@example.invalid'}],options:['renewal']},'/api/renewals')).code,400);
 });
 
 test('并发 2FA 将 mailAccess 固定在本行，不跨行复用，也不进入事件',async()=>{

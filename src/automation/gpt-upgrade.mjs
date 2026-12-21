@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import { startAdsPowerProfile, stopAdsPowerProfile } from './adspower.mjs';
 import { startBitBrowserProfile, stopBitBrowserProfile } from './bitbrowser.mjs';
+import { startMoreLoginProfile, stopMoreLoginProfile } from './morelogin.mjs';
 import { startGoogleIncognitoBrowser, stopGoogleIncognitoBrowser } from './google-incognito.mjs';
 import { inspectLatestInvoice, inspectInvoiceDownload, downloadInvoicePdf } from './invoice.mjs';
 import { inspectBillingProof, setBillingBrowserZoom, readBillingBrowserZoom } from './billing-proof.mjs';
@@ -184,7 +185,8 @@ function preferredChatGptTarget(targets) {
 }
 
 async function connectChatGptPage(debugPort, options = {}) {
-  if (options.rechargeType === 'bit') return connectBitChatGptPage(debugPort, options.onStep);
+  if (options.rechargeType === 'morelogin') return connectFingerprintChatGptPage(debugPort, options.onStep, 'MoreLogin');
+  if (options.rechargeType === 'bit') return connectFingerprintChatGptPage(debugPort, options.onStep);
   const targets = await getTargets(debugPort);
   let target;
   if (options.activate) target = preferredChatGptTarget(targets);
@@ -198,17 +200,18 @@ async function connectChatGptPage(debugPort, options = {}) {
   return options.activate ? activateChatGptPage(page, options.onStep) : page;
 }
 
-async function connectBitChatGptPage(debugPort, onStep = () => {}) {
-  onStep('查找比特窗口中的 ChatGPT 标签');
+async function connectFingerprintChatGptPage(debugPort, onStep = () => {}, name = '比特') {
+  onStep(`查找${name}窗口中的 ChatGPT 标签`);
+  const browserName = name === '比特' ? '比特浏览器' : name;
   const listTargets = () => getTargets(debugPort).catch(() => null);
   // 窗口先打开、调试标签随后就绪，等到能读取标签列表才决定是否新建。
-  const targets = await waitForValue(listTargets, Array.isArray, CHECKOUT_WAIT_MILLISECONDS, '比特窗口调试标签尚未就绪');
+  const targets = await waitForValue(listTargets, Array.isArray, CHECKOUT_WAIT_MILLISECONDS, `${name}窗口调试标签尚未就绪`);
   let target = preferredChatGptTarget(targets);
   if (!target) {
-    onStep('在当前比特窗口新建 ChatGPT 标签');
+    onStep(`在当前${name}窗口新建 ChatGPT 标签`);
     const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`, {signal:taskWaitScope.getStore()?.signal});
     const endpoint = response.ok ? await response.json() : null;
-    if (!endpoint?.webSocketDebuggerUrl) throw new Error('比特浏览器未返回可用的标签创建接口');
+    if (!endpoint?.webSocketDebuggerUrl) throw new Error(`${browserName}未返回可用的标签创建接口`);
     const browser = await connectCdp(endpoint.webSocketDebuggerUrl);
     let targetId;
     try {
@@ -216,7 +219,7 @@ async function connectBitChatGptPage(debugPort, onStep = () => {}) {
     } finally {
       browser.close();
     }
-    if (!targetId) throw new Error('比特浏览器未返回新建 ChatGPT 标签标识');
+    if (!targetId) throw new Error(`${browserName}未返回新建 ChatGPT 标签标识`);
     target = await waitForValue(async () => (await listTargets())?.find(item => item.id === targetId && item.webSocketDebuggerUrl),
       Boolean, CHECKOUT_WAIT_MILLISECONDS, '新建的 ChatGPT 标签尚不可控制');
   }
@@ -2601,7 +2604,7 @@ async function fillLoginIfNeeded(page, row, onStatus, rechargeType, debugPort, i
       const kind = loginStateKind(state);
       if (kind === 'home') return;
       if (['email', 'password', 'manual', 'code'].includes(kind) && !notified.has(kind)) {
-        const browserName = rechargeType === 'bit' ? '比特浏览器' : 'AdsPower';
+        const browserName = fingerprintBrowserName(rechargeType);
         onStatus(`ChatGPT 需要登录验证，请在 ${browserName} 窗口手动完成密码/验证码或安全验证；本程序不读取密码`);
         notified.add(kind);
       }
@@ -2678,7 +2681,7 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
       const navigation = await page.command('Page.navigate', { url: 'https://chatgpt.com/' });
       if (navigation?.errorText && (!adsMode || navigation.errorText !== 'net::ERR_ABORTED')) throw new Error(`返回 ChatGPT 首页失败：${navigation.errorText}`);
     } else {
-      onStep(proofContext.rechargeType === 'bit' ? '比特浏览器当前已在 chatgpt.com 首页' : 'AdsPower 当前已在 chatgpt.com 首页');
+      onStep(proofContext.rechargeType === 'bit' ? '比特浏览器当前已在 chatgpt.com 首页' : `${fingerprintBrowserName(proofContext.rechargeType)} 当前已在 chatgpt.com 首页`);
     }
 
     onStep('等待 chatgpt.com 首页或登录入口加载完成');
@@ -2847,7 +2850,7 @@ async function openChatGptAndPreparePayment(profile, row, product, selection, on
 
 // 购买与独立补做共用附加动作；此函数不包含套餐、卡资料或支付提交逻辑。
 async function runPostPurchaseActions(page, profile, row, proofContext, onStep, onStatus) {
-  const browserName = proofContext.rechargeType === 'bit' ? '比特浏览器' : 'AdsPower';
+  const browserName = fingerprintBrowserName(proofContext.rechargeType);
   return await completePostPurchase(proofContext.additionalOptions,
       () => captureAccountBillingProof(page, {
         email:row.email, debugPort:profile.debugPort, purchasedAmount:proofContext.purchasedAmount,
@@ -2889,11 +2892,20 @@ async function checkAccountHome(page, step) {
 
 const additionalFields = {accountCheck:['accountCheckStatus','accountCheckError'],screenshot:['screenshotUrl','screenshotError','screenshotStatus'], invoice:['invoiceFileName','invoiceError','invoiceStatus'], cpa:['cpaJson','cpaError','cpaStatus'], '2fa':['twoFactorKey','twoFactorError','twoFactorStatus']};
 
+function fingerprintBrowserName(type) {
+  return type === 'morelogin' ? 'MoreLogin' : type === 'bit' ? '比特浏览器' : 'AdsPower';
+}
+function fingerprintBrowserField(type) {
+  return type === 'morelogin' ? 'moreLoginSerialNumber' : type === 'bit' ? 'bitBrowserId' : 'adsPowerSerialNumber';
+}
+
 function fingerprintBrowser(rechargeType) {
-  // 只替换窗口启停和 ID 字段，连接 CDP 后走同一套充值与附加功能。
-  return rechargeType === 'bit'
-    ? {field:'bitBrowserId', name:'比特浏览器', start:startBitBrowserProfile, stop:stopBitBrowserProfile}
-    : {field:'adsPowerSerialNumber', name:'AdsPower', start:startAdsPowerProfile, stop:stopAdsPowerProfile};
+  // 仅按供应商替换窗口启停和标识，页面流程共用。
+  const field = fingerprintBrowserField(rechargeType);
+  const name = fingerprintBrowserName(rechargeType);
+  if (rechargeType === 'morelogin') return {field,name,start:startMoreLoginProfile,stop:stopMoreLoginProfile};
+  if (rechargeType === 'bit') return {field,name,start:startBitBrowserProfile,stop:stopBitBrowserProfile};
+  return {field,name,start:startAdsPowerProfile,stop:stopAdsPowerProfile};
 }
 
 export async function runAdditionalJob({jobId, row, renewalMode = false, option, options, rechargeType = 'ads', apiBase, apiKey, verificationPassword = '', onEvent = () => {}, registerRowControl = () => {}}) {
@@ -2915,13 +2927,14 @@ export async function runAdditionalJob({jobId, row, renewalMode = false, option,
   let interruptionError;
   let loginFailure = '';
   let currentStep = `启动 ${browser.name}`;
-  let bitStartFailure = '';
+  let vendorStartFailure = '';
+  let profile;
   let result = checkOnly ? {accountCheckStatus:'pending',accountCheckError:''} : initialPostPurchaseResult(selectedOptions);
   const fields = selectedOptions.flatMap(item=>additionalFields[item]);
   // 只发布本次选中的附加项，避免空默认值覆盖其他已取得的结果。
   const selected = () => Object.fromEntries(fields.map(key => [key, result[key]]));
   const emit = payload => { if (active) onEvent({index, option, additionalOptions:selectedOptions, paymentConfirmed:false, purchase:false, ...payload}); };
-  const stop = () => browser.stop({serialNumber, apiBase, apiKey}).catch(() => {});
+  const stop = () => browser.stop({serialNumber, apiBase, apiKey,profileId:profile?.profileId}).catch(() => {});
   const step = message => { currentStep = message; emit({type:'step_started', message:`${prefix}：${message}`}); };
   const interruption = createRowInterruption({index, deadline, controller, registerRowControl, onInterrupt:error => {
     interruptionError = error;
@@ -2931,8 +2944,8 @@ export async function runAdditionalJob({jobId, row, renewalMode = false, option,
   emit({type:'additional_started', ...selected(), message:checkOnly ? `${prefix}：开始账号检查` : `${prefix}：执行所选附加功能：${label}`});
   const work = runWithTaskBudget(async () => {
     assertTaskActive();
-    const profile = await browser.start({serialNumber, apiBase, apiKey, signal:controller.signal}).catch(error => {
-      if (rechargeType === 'bit') bitStartFailure = error.message;
+    profile = await browser.start({serialNumber, apiBase, apiKey, signal:controller.signal}).catch(error => {
+      if (rechargeType !== 'ads') vendorStartFailure = error.message;
       throw error;
     });
     if (!active) { await stop(); throw new Error(ROW_TIMEOUT_MESSAGE); }
@@ -2955,7 +2968,7 @@ export async function runAdditionalJob({jobId, row, renewalMode = false, option,
     result = await Promise.race([work, interruption.wait]);
   } catch (error) {
     if (isLoggedOutError(error) || (checkOnly && ['session_expired','login_again','check_verification','invalid_credentials','invalid_code'].includes(error.code))) loginFailure = error.message;
-    const reason = interruptionError?.message || loginFailure || bitStartFailure || '浏览器未就绪或连接中断，请单独重试';
+    const reason = interruptionError?.message || loginFailure || vendorStartFailure || '浏览器未就绪或连接中断，请单独重试';
     if (checkOnly) {
       result = {accountCheckStatus:interruptionError?.code === 'ROW_STOPPED' ? 'cancelled' : 'failed',
         accountCheckError:loginFailure || interruptionError?.message || currentStep + '失败，请检查浏览器和网络'};
@@ -3006,24 +3019,25 @@ export async function runAdditionalBatch({rows, additionalOptions, concurrency=1
   return results;
 }
 
-export async function runRenewalBatch({rows, renewal, additionalOptions, concurrency, shouldStop, ...common}) {
-  if (!renewal) return runAdditionalBatch({rows,additionalOptions,concurrency,shouldStop,...common,renewalMode:true});
+export async function runRenewalBatch({rows, renewal, additionalOptions, concurrency, shouldStop, rechargeType = 'ads', ...common}) {
+  if (!renewal) return runAdditionalBatch({rows,additionalOptions,concurrency,shouldStop,...common,rechargeType,renewalMode:true});
+  const provider = fingerprintBrowser(rechargeType);
   const {jobId,apiBase,apiKey,onEvent,registerRowControl} = common;
   const results = await runWithConcurrency(rows,concurrency,async (row,position) => {
     const index = row.__uiIndex ?? position;
-    const serialNumber = row.adsPowerSerialNumber;
-    const prefix = `第 ${index+1} 条 / AdsPower ${serialNumber}：`;
+    const serialNumber = row[provider.field];
+    const prefix = `第 ${index+1} 条 / ${provider.name} ${serialNumber}：`;
     const controller = new AbortController();
     const deadline = Date.now()+ROW_TIMEOUT_MILLISECONDS;
     let active = true;
     let submitted = false;
     let payment;
     let proof = initialPostPurchaseResult(additionalOptions);
-    let page, settings, browser;
-    let stage = '启动 AdsPower';
+    let page, settings, browser, profile;
+    let stage = `启动 ${provider.name}`;
     const emit = (type,message,details={}) => onEvent({type,index,serialNumber,message:prefix+message,...details});
     const step = message => { stage=message; if(active) emit('step_started',message); };
-    const stop = () => stopAdsPowerProfile({serialNumber,apiBase,apiKey});
+    const stop = () => provider.stop({serialNumber,apiBase,apiKey,profileId:profile?.profileId});
     const interruption = createRowInterruption({index,deadline,controller,registerRowControl,onInterrupt:error=>{
       if (error.code === 'ROW_STOPPED') emit('row_stop_requested','正在终止本行');
       active = false;
@@ -3033,10 +3047,10 @@ export async function runRenewalBatch({rows, renewal, additionalOptions, concurr
     let message = '没有待付账单，本行结束';
     let paymentReviewRequired = false;
     const work = runWithTaskBudget(async () => {
-      const profile = await startAdsPowerProfile({serialNumber,apiBase,apiKey,signal:controller.signal});
+      profile = await provider.start({serialNumber,apiBase,apiKey,signal:controller.signal});
       if (!active) { await stop(); return; }
       step('打开账单');
-      page = await connectChatGptPage(profile.debugPort,{preferHome:true});
+      page = await connectChatGptPage(profile.debugPort,{preferHome:true,rechargeType,onStep:step});
       settings = await openAccountSettings(page,profile.debugPort,step);
       const billing = settings.page;
       const dismissBillingPopup = createOverlayDismissal(billing,step,'billing');
@@ -3063,7 +3077,7 @@ export async function runRenewalBatch({rows, renewal, additionalOptions, concurr
           payment=result;
           message=`续费已付款 ${result.amount}`;
           emit('row_payment_confirmed',message,{subscriptionType:result.subscriptionType,paymentConfirmed:true});
-          proof = await runPostPurchaseActions(billing,profile,row,{jobId,index,additionalOptions,
+          proof = await runPostPurchaseActions(billing,profile,row,{jobId,index,rechargeType,additionalOptions,
             downloadInvoice:()=>downloadHostedInvoice(browser,invoicePage,step),
             onPostPurchaseProgress:patch=>{
               if (!active) return;
@@ -3079,7 +3093,7 @@ export async function runRenewalBatch({rows, renewal, additionalOptions, concurr
       await Promise.race([work,interruption.wait]);
     } catch (error) {
       const paymentFailed = error.code === 'RENEWAL_PAYMENT_FAILED';
-      const known = /^(账单邮箱与导入|最上方待付账单|打开了多个新标签|待付账单需要本行|待付账单已变化|原待付账单已变化|Stripe 发票页面仍无法打开)/.test(error.message);
+      const known = /^(?:MoreLogin |账单邮箱与导入|最上方待付账单|打开了多个新标签|待付账单需要本行|待付账单已变化|原待付账单已变化|Stripe 发票页面仍无法打开)/.test(error.message);
       if (!payment) {
         paymentReviewRequired = submitted && !paymentFailed;
         terminal = paymentReviewRequired || error.code === 'ROW_STOPPED' ? 'row_cancelled' : 'row_failed';
@@ -3112,7 +3126,7 @@ export async function runRenewalBatch({rows, renewal, additionalOptions, concurr
   return rows.map((row,position)=>{
     const index = row.__uiIndex ?? position;
     if (results[position]) return {...results[position], index};
-    const message = `第 ${index+1} 条 / AdsPower ${row.adsPowerSerialNumber}：排队任务已终止`;
+    const message = `第 ${index+1} 条 / ${provider.name} ${row[provider.field]}：排队任务已终止`;
     onEvent({type:'row_cancelled',index,message});
     return {index,status:'cancelled'};
   });
@@ -3148,7 +3162,7 @@ async function runWithConcurrency(rows, concurrency, worker, shouldStop = () => 
 }
 
 function validatePaymentRow(row, rechargeType) {
-  const profileField = rechargeType === 'bit' ? 'bitBrowserId' : 'adsPowerSerialNumber';
+  const profileField = fingerprintBrowserField(rechargeType);
   const requiredFields = rechargeType === 'google-incognito'
     ? ['email', 'password', 'cardNumber', 'expires_at', 'cvv']
     : [profileField, 'email', 'cardNumber', 'expires_at', 'cvv'];
@@ -3179,7 +3193,7 @@ export async function runUpgradeJob({
   if (!PRODUCTS.includes(product)) throw new Error(`不支持的 GPT 产品：${product}`);
   const selection = resolveProSelection({ rechargeType, planAmount, multiplier });
   const selectedOptions = resolveAdditionalOptions(additionalOptions, rechargeType);
-  if (!['ads', 'bit', 'google-incognito'].includes(rechargeType)) throw new Error(`不支持的充值类型：${rechargeType}`);
+  if (!['ads', 'bit', 'morelogin', 'google-incognito'].includes(rechargeType)) throw new Error(`不支持的充值类型：${rechargeType}`);
   const incognito = rechargeType === 'google-incognito';
   const browser = fingerprintBrowser(rechargeType);
 
@@ -3201,7 +3215,7 @@ export async function runUpgradeJob({
     let postPurchaseResult = initialPostPurchaseResult(selectedOptions);
     const stopBrowser = () => incognito
       ? stopGoogleIncognitoBrowser(profile)
-      : browser.stop({ serialNumber, apiBase, apiKey }).catch(() => {});
+      : browser.stop({ serialNumber, apiBase, apiKey, profileId:profile?.profileId }).catch(() => {});
     const emit = (payload) => {
       if (!active) return;
       onEvent(payload);

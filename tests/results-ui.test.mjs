@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { buildResultsExcel } from '../public/task-excel.js';
 import { parseCsv } from '../public/csv.js';
+import { BROWSER_SERIAL_COLUMN, browserNames, browserConnection as connectionFor, moreLoginDefaultBase } from '../public/browser-selection.js';
 import '../public/vendor/exceljs-4.4.0.min.js';
 import { buildResultsRows, twoFactorStatusText, cpaStatusText, invoiceStatusText } from '../public/task-export.js';
 
@@ -25,6 +26,7 @@ function uiFixture() {
   const options = [{name:'additionalOptions', value:'2fa', checked:true}];
   const reads = [];
   const context = vm.createContext({
+    BROWSER_SERIAL_COLUMN, browserNames, connectionFor, moreLoginDefaultBase, setBrowserSelectionBusy(){},
     parseCsv, buildResultsRows, buildResultsExcel:(...args)=>buildResultsExcel(...args, {ExcelJS:globalThis.ExcelJS}), twoFactorStatusText, cpaStatusText, invoiceStatusText, console, setTimeout, Blob,
     URL:{createObjectURL:blob => {downloaded = blob; return 'blob:fixture';}, revokeObjectURL(){}},
     localStorage:{getItem:() => null, setItem:() => {throw Error('不应写入设置');}},
@@ -117,7 +119,7 @@ test('AdsPower F 列 mailAccess 可选，旧五列按表头导入且忽略密码
   const {context, handlers, download, elements} = uiFixture();
   handlers.get('#download-template:click')({preventDefault(){}});
   const template = await download().text();
-  assert.equal(template, await readFile(new URL('../gpt-upgrade-template.csv', import.meta.url), 'utf8'));
+  assert.deepEqual(Buffer.from(await download().arrayBuffer()), await readFile(new URL('../gpt-upgrade-template.csv', import.meta.url)));
   context.csv = template;
   const imported = JSON.parse(vm.runInContext("JSON.stringify(csvRows(csv, 'ads'))", context));
   assert.deepEqual(Object.keys(imported[0]), ['adsPowerSerialNumber', 'email', 'cardNumber', 'expires_at', 'cvv', 'mailAccess']);
@@ -261,8 +263,8 @@ test('切换比特浏览器后导入窗口 ID，并仅发送比特设置和对�
   assert.equal(settings.other,'keep');
   handlers.get('#recharge-type:change')({target:{value:'bit'}});
   handlers.get('#download-template:click')({preventDefault(){}});
-  assert.match(await download().text(),/^bitBrowserId,email,cardNumber,expires_at,cvv,mailAccess/);
-  assert.equal(downloadName(),'gpt-upgrade-bitbrowser-template.csv');
+  assert.deepEqual(Buffer.from(await download().arrayBuffer()),await readFile(new URL('../gpt-upgrade-template.csv', import.meta.url)));
+  assert.equal(downloadName(),'gpt-upgrade-template.csv');
   context.crypto = {getRandomValues:array=>array.fill(0)};
   let posted;
   context.fetch = async (url, init) => {
@@ -529,4 +531,17 @@ test('同一个文件可重新导入，取消文件选择保留当前任务，�
   vm.runInContext("events.onmessage({data:JSON.stringify({type:'row_payment_confirmed',index:0,subscriptionType:'Pro / $200 / 月'})})",context);
   assert.equal(vm.runInContext('rowStates[0].paymentReviewRequired',context),false);
   assert.equal(vm.runInContext('canRetryRow(0)',context),false);
+});
+
+test('MoreLogin 下载同一份通用模板，导入后请求独立的本机接口地址',async()=>{
+  const {context,handlers,download,downloadName}=uiFixture();
+  handlers.get('#recharge-type:change')({target:{value:'morelogin'}});
+  handlers.get('#download-template:click')({preventDefault(){}});
+  assert.deepEqual(Buffer.from(await download().arrayBuffer()),await readFile(new URL('../gpt-upgrade-template.csv', import.meta.url)));
+  assert.equal(downloadName(),'gpt-upgrade-template.csv');
+  context.csv='browserSerialNumber,email\n7,fixture@example.invalid';
+  const rows=vm.runInContext('csvRows(csv,rechargeType)',context);
+  assert.equal(rows[0].moreLoginSerialNumber,'7');
+  assert.equal(vm.runInContext('browserConnection().apiBase',context),'http://127.0.0.1:40000');
+  assert.throws(()=>vm.runInContext("csvRows('adsPowerSerialNumber,email\\n7,fixture@example.invalid','morelogin')",context),/缺少字段/);
 });

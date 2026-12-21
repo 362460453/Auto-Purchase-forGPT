@@ -1,2 +1,2 @@
-adsPowerSerialNumber,email,cardNumber,expires_at,cvv,mailAccess
-10001,name@example.com,4111111111111111,0931,123,
+﻿browserSerialNumber,email,cardNumber,expires_at,cvv,mailAccess,gpt密码,gpt2fa,快速接码
+10001,name@example.com,4111111111111111,0931,123,,,,

@@ -39,7 +39,7 @@ export function createTaskHistory(events = []) {
     const message = event.message || '';
     if (event.type === 'job_started') {
       batch.started = event.timestamp;
-      if (event.rechargeType === 'bit') batch.rechargeType = 'bit';
+      if (['bit','morelogin'].includes(event.rechargeType)) batch.rechargeType = event.rechargeType;
       if (event.taskMode === 'renewal') batch.taskMode = 'renewal';
       batch.title = localizeHistoryText(event.historyTitle || message.split('已启动')[0] || '任务');
       batch.expected = Number(message.match(/已启动：\s*(\d+) 条/)?.[1] || 0);
@@ -49,7 +49,7 @@ export function createTaskHistory(events = []) {
       batch.ended = event.timestamp;
       batch.failed = event.type === 'job_failed';
     }
-    const prefix = /^第 (\d+) 条 \/ (?:(?:AdsPower|比特浏览器) ([^：]+)|谷歌无痕模式)：/.exec(message);
+    const prefix = /^第 (\d+) 条 \/ (?:(?:AdsPower|比特浏览器|MoreLogin) ([^：]+)|谷歌无痕模式)：/.exec(message);
     const index = event.index ?? (prefix ? Number(prefix[1]) - 1 : undefined);
     if (!Number.isInteger(index) || index < 0) return;
     const row = rowFor(index);
