@@ -3,7 +3,8 @@ import {createTaskHistory} from '../src/task-history.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import {readFile}from'node:fs/promises';
+import {readFile,mkdtemp,rm}from'node:fs/promises';
+import {tmpdir} from 'node:os';
 import {AsyncLocalStorage}from'node:async_hooks';
 import * as path from 'node:path';
 import {randomUUID}from'node:crypto';
@@ -51,8 +52,10 @@ test('批量附加任务可终止本行并继续下一行，停止排队不会�
  assert.deepEqual(f.starts,['7']);assert.equal(results[0].additionalStatus,'cancelled');assert.equal(results[1].status,'cancelled');assert.equal(results[2].status,'cancelled');
 });
 
-test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加不要求付款记录、不接收卡资料',async()=>{
- let server=(await readFile(new URL('../server.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'').replace("fileURLToPath(new URL('.', import.meta.url))","'/tmp/fixture'");
+test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加不要求付款记录、不接收卡资料',async(t)=>{
+ const directory=await mkdtemp(path.join(tmpdir(),'execution-fixture-'));
+ t.after(()=>rm(directory,{force:true,recursive:true}));
+ let server=(await readFile(new URL('../server.mjs',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'').replace("fileURLToPath(new URL('.', import.meta.url))",JSON.stringify(directory));
  const calls=[];const c=vm.createContext({...path,moreLoginConnection,validMoreLoginSerial,createTaskHistory,createPaidProfiles,createJobResults,resolveProSelection,resolveAdditionalOptions,process:{env:{},on(){}},crypto:{randomUUID},readdir:async()=>[],mkdir:async()=>{},appendFile:async()=>{},http:{createServer:()=>({listen(){}})},console,
   resolveBitBrowserWindowIds:async (ids,{apiBase,apiKey},emails)=>{
     assert.equal(apiBase,'http://127.0.0.1:54345');assert.equal(apiKey,'fixture-bit');
@@ -66,7 +69,7 @@ test('HTTP 明确区分充值与附加执行，默认兼容旧客户端；附加
   runRenewalBatch:async input=>{calls.push({kind:'renewal',input});return[];}});
  await vm.runInContext(`(async()=>{${server}\nglobalThis.handle=handleRequest;globalThis.markPaid=(serial,rechargeType)=>paidProfiles.capture({type:'row_payment_confirmed',serialNumber:serial,rechargeType});globalThis.markReview=serial=>paidProfiles.capture({type:'row_cancelled',serialNumber:serial,paymentReviewRequired:true});})()`,c);
  async function request(input,url='/api/jobs'){
-  let code,body;const req={method:'POST',url,headers:{},async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify(input));}};
+  let code,body;const req={method:'POST',url,headers:{'x-history-key':'a'.repeat(64)},async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify(input));}};
   await c.handle(req,{writeHead:n=>code=n,end:text=>body=JSON.parse(text)});await new Promise(r=>setImmediate(r));return{code,body};
  }
  const row={adsPowerSerialNumber:'unrecorded',email:'fixture@example.invalid',__uiIndex:7,cardNumber:'DO-NOT-PASS',billingAddressLine1:'DO-NOT-PASS'};

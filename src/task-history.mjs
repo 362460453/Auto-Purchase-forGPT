@@ -39,6 +39,7 @@ export function createTaskHistory(events = []) {
     const message = event.message || '';
     if (event.type === 'job_started') {
       batch.started = event.timestamp;
+      batch.archived = event.archived === true;
       if (['bit','morelogin'].includes(event.rechargeType)) batch.rechargeType = event.rechargeType;
       if (event.taskMode === 'renewal') batch.taskMode = 'renewal';
       batch.title = localizeHistoryText(event.historyTitle || message.split('已启动')[0] || '任务');
@@ -54,6 +55,11 @@ export function createTaskHistory(events = []) {
     if (!Number.isInteger(index) || index < 0) return;
     const row = rowFor(index);
     row.serial ||= event.serialNumber || prefix?.[2] || '';
+    for (const key of ['archiveFailed','keyRecorded','authorizationRecorded']) if (event[key]) row[key] = true;
+    if (event.subscriptionType) row.subscriptionType = event.subscriptionType;
+    for (const key of ['screenshotStatus','invoiceStatus','twoFactorStatus','cpaStatus']) {
+      if (event[key]) row[key] = event[key];
+    }
     // 扣款确认后，最终事件只补充附加项结果，普通步骤不能覆盖主任务结果。
     if (row.finished && event.type !== 'row_succeeded') return;
     row.detail = localizeHistoryText(message.slice(prefix?.[0].length || 0)) || row.detail;
@@ -84,7 +90,7 @@ export function createTaskHistory(events = []) {
     return {id:batch.id, started:batch.started, ended:batch.ended, title:batch.title, status, total,
       completed, failed, cancelled, exceptions, unknown, ...(batch.rechargeType ? {rechargeType:batch.rechargeType} : {}),
       ...(batch.taskMode ? {taskMode:batch.taskMode} : {}),
-      ...(includeRows ? {rows} : {})};
+      ...(batch.archived ? {archived:true} : {}), ...(includeRows ? {rows} : {})};
   }
   events.forEach(capture);
   function startedBetween(from, to) {

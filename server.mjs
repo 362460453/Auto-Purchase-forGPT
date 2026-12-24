@@ -63,6 +63,7 @@ function persistedEvent(payload) {
   }
   if (payload.type === 'job_started') {
     event.flowVersion = 1;
+    event.archived = true;
     event.historyRows = payload.historyRows;
     event.historyTitle = payload.historyTitle;
   }
@@ -70,6 +71,10 @@ function persistedEvent(payload) {
   for (const field of ['screenshotStatus','invoiceStatus','cpaStatus','twoFactorStatus']) {
     if (['completed','failed','pending','skipped','already_enabled'].includes(payload[field])) event[field] = payload[field];
   }
+  if (payload.archiveFailed) event.archiveFailed = true;
+  // 仅记录曾成功写入的标记，文件丢失时须告警，不能把缺失的密钥当成从未取得。
+  if (payload.twoFactorKeyArchived) event.keyRecorded = true;
+  if (payload.cpaJsonAvailable && !payload.archiveFailed) event.authorizationRecorded = true;
   if (payload.type === 'row_started') event.subscriptionType = payload.subscriptionType;
   if (payload.type === 'additional_finished') event.additionalStatus = payload.additionalStatus;
   if (Array.isArray(payload.plans)) event.plans = payload.plans.map((plan) => ({title: plan.title}));
@@ -99,7 +104,7 @@ async function recentEventLogs(limit = 1000) {
 }
 
 const jobs = new Map();
-const privateResults = createJobResults();
+const privateResults = createJobResults(join(projectDirectory,'data'));
 // 保留历史查询所用的付款记录，任务提交只检查当前批次资料和窗口占用。
 const savedEvents = await recentEventLogs(0);
 const paidProfiles = createPaidProfiles(savedEvents);
@@ -110,7 +115,18 @@ const busyProfiles = new Set();
 let pendingLogs = Promise.resolve();
 const publish = (payload) => {
   const event = privateResults.capture({timestamp:new Date().toISOString(), ...payload});
+  if (event.archiveFailed) event.message = (event.message || '') + '；历史保存异常，请保留本页并立即导出结果';
   history.capture(persistedEvent(event));
+  // 只在结果节点刷新可读记录，结束通知发出时批次尚未从执行池移除。
+  const ended = ['job_finished','job_failed'].includes(event.type);
+  if (ended || ['job_started','row_payment_confirmed','row_succeeded','row_failed','row_cancelled',
+    'additional_progress','additional_finished','post_purchase_progress'].includes(event.type)) {
+    try { privateResults.saveSummary(history.get(event.jobId,ended ? new Set() : jobs)); }
+    catch {
+      event.summaryFailed = true;
+      event.message = (event.message || '') + '；可读任务记录写入失败，请检查磁盘空间';
+    }
+  }
   paidProfiles.capture(event);
   for (const client of [...clients]) {
     try { client.write(`data: ${JSON.stringify(event)}\n\n`); }
@@ -118,12 +134,14 @@ const publish = (payload) => {
   }
   // 日志只保存流程状态和失败原因，不落盘 CSV、API-Key、完整卡资料或地址内容。
   pendingLogs = pendingLogs.then(() => appendEventLog(event)).catch((error) => console.error(`写入任务日志失败：${error.message}`));
+  // 初次读到密钥的回调位于验证码提交之前。写盘失败只中止该附加项，当前页面仍能导出。
+  if (event.twoFactorKeyArchived === false && event.twoFactorStatus === 'pending' && ['additional_progress','post_purchase_progress'].includes(event.type)) throw Error('密钥未存入历史');
 };
 
-function beginJob(busyKeys, labels = {}) {
+function beginJob(busyKeys, labels, request, rows, options) {
   if (busyKeys.some(key => busyProfiles.has(key))) throw new Error('该 Profile 正在执行任务，请等待结束');
   const jobId = crypto.randomUUID();
-  const resultToken = privateResults.create(jobId);
+  const resultToken = privateResults.create(jobId,{credential:request.headers['x-history-key'],rows,options});
   const job = {stopped:false, rowControls:new Map(), taskMode:labels.taskMode};
   jobs.set(jobId,job);
   busyKeys.forEach(key=>busyProfiles.add(key));
@@ -213,6 +231,21 @@ async function handleRequest(request, response) {
     await downloadDiagnostics(response, logDirectory, {job,index});
     return;
   }
+  const archivePath = /^\/api\/history\/([a-f0-9-]{36})\/(archive|export|image|invoice)(?:\/(\d{1,2}))?$/.exec(request.url);
+  if (request.method === 'GET' && archivePath) {
+    response.setHeader('Cache-Control','no-store');
+    const [,id,action,raw] = archivePath;
+    const index = raw === undefined ? undefined : Number(raw);
+    const file = action === 'image' || action === 'invoice';
+    try {
+      const result = privateResults.history(id,request.headers['x-history-key'],action,index);
+      if (file) sendText(response,200,result,{'Content-Type':action==='image'?'image/png':'application/pdf','X-Content-Type-Options':'nosniff'});
+      else send(response,200,result);
+    } catch {
+      send(response,file?404:403,{error:file?'附件不可用':'无法打开加密历史，请使用发起任务的浏览器和原地址'});
+    }
+    return;
+  }
   const historyPath = /^\/api\/history(?:\/([a-zA-Z0-9-]+))?$/.exec(request.url);
   if (request.method === 'GET' && historyPath) {
     response.setHeader('Cache-Control', 'no-store');
@@ -259,7 +292,7 @@ async function handleRequest(request, response) {
       }
       const keys = rows.map(row=>`${rechargeType}:${row[field]}`);
       if (new Set(keys).size !== keys.length) throw new Error(`同一批次不能重复使用同一个 ${moreLogin ? 'MoreLogin 序号' : 'AdsPower 编号'}`);
-      const batch = beginJob(keys,{taskMode:'renewal',...(moreLogin ? {rechargeType} : {})});
+      const batch = beginJob(keys,{taskMode:'renewal',...(moreLogin ? {rechargeType} : {})},request,rows,options);
       const historyRows = rows.map(row => ({index:row.__uiIndex, serial:row[field]}));
       batch.onEvent({type:'job_started',historyRows,historyTitle:'续费任务',message:`续费任务已启动：${rows.length} 条，并发 ${concurrency}`});
       batch.track(runRenewalBatch({rows,renewal,additionalOptions,concurrency,rechargeType,...batch,...connection}));
@@ -332,7 +365,7 @@ async function handleRequest(request, response) {
       if (new Set(serials).size !== serials.length) throw new Error('同一批次不能重复使用同一个 Profile');
       // 同一个浏览器窗口同一时间只允许一个批次使用。
       const busyKeys = serials.map(serial => `${rechargeType}:${serial}`);
-      const batch = beginJob(busyKeys,browserEvent);
+      const batch = beginJob(busyKeys,browserEvent,request,taskRows,additional ? [input.option] : input.additionalOptions);
       const {jobId,resultToken} = batch;
       const common = {...batch, rechargeType, apiBase, apiKey,
         // 验证密码仅留在本批运行上下文，不加入任务结果、广播或磁盘日志。

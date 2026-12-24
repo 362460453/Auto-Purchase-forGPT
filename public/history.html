@@ -10,14 +10,15 @@
   <main class="shell">
     <header><h1 id="batch-title">任务记录</h1></header>
     <section class="panel">
-      <div class="list-head">
+      <div class="list-head history-tools">
         <p id="batch-summary" role="status">正在读取任务记录…</p>
         <a id="batch-diagnostics" download hidden>导出本批诊断</a>
-        <button id="history-export" class="secondary" type="button" hidden>导出 Excel</button>
+        <button id="history-export" class="secondary" type="button" hidden>导出整批结果</button>
       </div>
+      <p id="archive-note" class="dialog-note"></p>
       <div id="history-export-status" role="status"></div>
       <div class="table-wrap history-detail"><table>
-        <thead><tr><th>行号</th><th id="history-profile-heading">AdsPower 编号</th><th>邮箱</th><th>卡号</th><th>执行结果</th><th>详情</th><th>结束时间</th><th>诊断</th></tr></thead>
+        <thead><tr><th>行号</th><th id="history-profile-heading">AdsPower 编号</th><th>邮箱</th><th>卡号</th><th>执行结果</th><th>详情</th><th>结束时间</th><th>订阅类型</th><th>两步验证</th><th>授权结果</th><th>截图</th><th>发票</th><th>操作</th></tr></thead>
         <tbody id="history-rows"></tbody>
       </table></div>
     </section>

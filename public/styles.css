@@ -129,6 +129,14 @@ html, #task-table-wrap { overscroll-behavior-x: none; }
 .history-badge { align-self: start; padding: 2px 8px; border-radius: 12px; background: #edf0ec; font-size: 11px; }
 .history-badge[data-status="已完成"] { color: #216843; background: #e5f2e6; }
 .history-badge[data-status="有异常"] { color: #90392f; background: #f9e8e4; }
+.history-tools { gap: 12px; flex-wrap: wrap; font-size: 13px; }
+.history-tools #batch-summary { flex: 1; }
+.history-detail td { max-width: none; }
+.history-detail td:nth-child(6), .history-detail td:nth-child(n+9):not(:last-child) { max-width: 24em; white-space: normal; overflow-wrap: anywhere; }
+.history-detail td:last-child, .history-detail th:last-child { position: sticky; right: 0; background: white; border-left: 1px solid var(--line); }
+.history-detail td:last-child a { margin-left: 10px; color: var(--muted); }
+.history-detail button { white-space: nowrap; }
+#archive-note[data-error="true"], #history-export-status:not(:empty) { font-size: 13px; color: #8a5a22; }
 #batch-summary { font-size: 13px; overflow-wrap: anywhere; }
 .history-detail td:nth-child(6) { min-width: 15em; white-space: normal; overflow-wrap: anywhere; }
 

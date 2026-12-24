@@ -84,6 +84,8 @@ async function runFlow(amount, {initialDue=217.75, finalDue=Number(amount), igno
       reloads.push(clock-firstRead);
       return {};
     }
+    assert.notEqual(method,'Page.bringToFront');
+    if (method==='Runtime.evaluate') return {result:{value:true}};
     if (method==='Page.getLayoutMetrics') return {cssVisualViewport:{zoom}};
     if (method==='Input.dispatchKeyEvent' && params.type==='rawKeyDown') {
       assert.equal(phase,'billing');

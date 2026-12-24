@@ -1,3 +1,5 @@
+import {tabVisible, withNativeTab} from './page-focus.mjs';
+
 // 账单截图只返回加载状态和几何信息，不将邮箱或账单正文写入日志。
 export function inspectBillingProof(purchasedAmount) {
   if (location.origin !== 'https://chatgpt.com') return {ready:false, screenshotReady:false};
@@ -100,37 +102,52 @@ export async function setBillingBrowserZoom(page, waitForValue, platform = proce
   const levelOf = zoom => smaller && Math.abs(zoom - 2/3) < 0.005 ? levels.length - 1
     : levels.findIndex(level => Math.abs(zoom - level) < 0.005);
   const percent = zoom => Number.isFinite(zoom) ? Math.round(zoom * 100) + '%' : '未返回缩放值';
-  await page.command('Page.bringToFront');
   const initialZoom = await readBillingBrowserZoom(page);
   onStep(`浏览器实际缩放为 ${percent(initialZoom)}`);
   let level = levelOf(initialZoom);
-  // 只从已知档位缩小。目标已到达时直接结束，避免浏览器跳档后还在等上一个比例。
-  while (level < levels.length - 1) {
-    const reset = level < 0;
-    const press = () => reset ? shortcut('0', 'Digit0', 48, 29) : shortcut('-', 'Minus', 189, 27);
-    const target = percent(levels[level + 1]);
-    onStep(reset ? '正在重置账单页缩放' : levels[level] === 0.75 ? '账单未完整入镜，正在将浏览器缩放再降一档' : `正在将账单页缩小到 ${target}`);
-    await press();
-    const before = reset ? initialZoom : levels[level];
-    const unchanged = value => Number.isFinite(value) && Math.abs(value - before) < 0.005;
-    const started = Date.now();
-    let retried = false;
-    // 快捷键被吞时，8 秒后仅在实际比例没变化时补一次，仍共用整行截止时间。
-    const zoom = await waitForValue(async () => {
-      const current = await readBillingBrowserZoom(page);
-      if (retried || !unchanged(current) || Date.now() - started < 8000) return current;
+  // 已达标时完全不动焦点。只有需要浏览器原生快捷键时才查看实际选中的标签。
+  if (level === levels.length - 1) return;
+  return withNativeTab(page, async () => {
+    const ensureSelected = async (retry = false) => {
+      if (!retry && await tabVisible(page)) return false;
+      onStep(retry ? '原生缩放未生效，激活账单标签复查' : '账单标签已隐藏，激活后再使用原生缩放');
       await page.command('Page.bringToFront');
-      const checked = await readBillingBrowserZoom(page);
-      if (unchanged(checked)) {
-        retried = true;
-        onStep(`账单页仍为 ${percent(checked)}，重新发送一次缩放快捷键`);
-        await press();
+      // 等待浏览器实际选中本页，沿用整行截止时间。未确认时不发送快捷键。
+      await waitForValue(() => tabVisible(page), Boolean, 600000, '等待账单标签可见后缩放');
+      return true;
+    };
+    while (level < levels.length - 1) {
+      if (await ensureSelected()) {
+        // 隐藏时读到的比例可能滞后，切回后不得把已达标的页面再缩小一档。
+        level = levelOf(await readBillingBrowserZoom(page));
+        if (level === levels.length - 1) return;
       }
-      return checked;
-    }, value => levelOf(value) > level, 600000, `等待账单页缩放到 ${target}`);
-    level = levelOf(zoom);
-    onStep(`账单页已确认缩放为 ${percent(zoom)}`);
-  }
+      const reset = level < 0;
+      const press = () => reset ? shortcut('0', 'Digit0', 48, 29) : shortcut('-', 'Minus', 189, 27);
+      const target = percent(levels[level + 1]);
+      onStep(reset ? '正在重置账单页缩放' : levels[level] === 0.75 ? '账单未完整入镜，正在将浏览器缩放再降一档' : `正在将账单页缩小到 ${target}`);
+      await press();
+      const before = reset ? initialZoom : levels[level];
+      const unchanged = value => Number.isFinite(value) && Math.abs(value - before) < 0.005;
+      const started = Date.now();
+      let retried = false;
+      // 快捷键被吞时，8 秒后仅在实际比例没变化时补一次，仍共用整行截止时间。
+      const zoom = await waitForValue(async () => {
+        const current = await readBillingBrowserZoom(page);
+        if (retried || !unchanged(current) || Date.now() - started < 8000) return current;
+        await ensureSelected(true);
+        const checked = await readBillingBrowserZoom(page);
+        if (unchanged(checked)) {
+          retried = true;
+          onStep(`账单页仍为 ${percent(checked)}，重新发送一次缩放快捷键`);
+          await press();
+        }
+        return checked;
+      }, value => levelOf(value) > level, 600000, `等待账单页缩放到 ${target}`);
+      level = levelOf(zoom);
+      onStep(`账单页已确认缩放为 ${percent(zoom)}`);
+    }
+  });
 }
 
 export async function readBillingBrowserZoom(page) {

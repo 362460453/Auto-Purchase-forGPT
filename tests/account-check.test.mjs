@@ -58,7 +58,7 @@ test('只打开首页，未登录和迟到的失效弹窗判失败，慢加载�
       startAdsPowerProfile:start,stopAdsPowerProfile:stop,startBitBrowserProfile:start,stopBitBrowserProfile:stop});
     vm.runInContext(source,c);
     c.connectChatGptPage=async (port,settings)=>{
-      assert.equal(settings.activate,true);
+      assert.equal(settings.preferExactHome,true);
       return {port,close(){},command:async(method,params)=>{
         if (method==='Page.navigate') {navigations.push(params.url);return port===3?{errorText:'net::ERR_ABORTED'}:{};}
         assert.ok(['Page.enable','Runtime.enable'].includes(method));

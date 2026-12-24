@@ -98,7 +98,8 @@ test('邮箱新标签在原 Profile 的 browserContext 内，结束只关闭自�
   const driver=createEmailVerificationDriver({page,debugPort:1,isActive:()=>true,getTargets:async()=>[{id:'another',webSocketDebuggerUrl:'wrong'},{id:'mail-target',webSocketDebuggerUrl:'correct'}],
     connectCdp:async url=>{assert.equal(url,'correct');return mailPage;}});
   await driver.open();await driver.activate('auth');await driver.close();
-  assert.deepEqual(calls.find(c=>c.method==='Target.createTarget').args,{url:'about:blank',browserContextId:'context-a'});
+  assert.deepEqual(calls.find(c=>c.method==='Target.createTarget').args,{url:'about:blank',background:true,browserContextId:'context-a'});
   assert.deepEqual(calls.filter(c=>c.method==='Target.closeTarget').map(c=>c.args.targetId),['mail-target']);
+  assert.equal(calls.some(c=>c.method==='Target.activateTarget'||c.method==='Page.bringToFront'),false);
   assert.equal(disconnected,1);
 });

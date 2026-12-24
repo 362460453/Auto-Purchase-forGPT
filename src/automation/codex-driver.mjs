@@ -43,7 +43,7 @@ export function createCodexDriver({ manager, debugPort, isActive, onStep, onVeri
       check();
       onStep('CPA：创建独立授权标签');
       let created;
-      try { created = await manager.command('Target.createTarget', {url:'about:blank'}); }
+      try { created = await manager.command('Target.createTarget', {url:'about:blank',background:true}); }
       catch { throw new CodexAuthorizationError(`CPA 创建授权标签失败，${browserName} 已启动但 CDP 未能新建页面`); }
       if (!created?.targetId) throw new CodexAuthorizationError('CPA 新建授权标签未返回标识');
       targetId = created.targetId;
@@ -82,7 +82,6 @@ export function createCodexDriver({ manager, debugPort, isActive, onStep, onVeri
         })().catch(() => { callbackFailure = true; });
       });
       await prepare('绑定本地授权回调', 'Fetch.enable', {patterns:[{urlPattern:`${CODEX_CALLBACK}*`, requestStage:'Request'}]});
-      await prepare('显示授权标签', 'Page.bringToFront');
       onStep('CPA：加载 auth.openai.com 授权页');
       // 导航与授权状态机共享整行剩余时间；浏览器明确拒绝导航才提前失败，绝不重复导航。
       try {

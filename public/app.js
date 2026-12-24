@@ -1,4 +1,4 @@
-import { loadRecentHistory, scheduleHistoryRefresh, rememberHistoryRows } from './task-history.js';
+import { loadRecentHistory, scheduleHistoryRefresh, rememberHistoryRows, historyHeaders } from './task-history.js';
 import { twoFactorStatusText, cpaStatusText, invoiceStatusText } from './task-export.js';
 import { buildResultsExcel } from './task-excel.js';
 import { parseCsv } from './csv.js';
@@ -36,7 +36,7 @@ const settings = {
   moreLoginApiKey: typeof stored.moreLoginApiKey === 'string' ? stored.moreLoginApiKey : '',
   verificationPassword: typeof stored.verificationPassword === 'string' ? stored.verificationPassword : '',
 };
-// 用户提供的 OR 地址按整条维护；街道、城市、州、邮编不得拆开随机组合。
+// 沿用原地址池名称，按州筛选后整条抽取，街道、城市、州和邮编始终配套。
 const OR_BILLING_ADDRESSES = Object.freeze([
   { street: '2219 School Street', city: 'Salem', state: 'OR', zip: '97463' },
   { street: '819 E 3rd Street', city: 'Eugene', state: 'OR', zip: '97302' },
@@ -61,9 +61,18 @@ const OR_BILLING_ADDRESSES = Object.freeze([
   { street: '1970 Kub Coves', city: 'Brownsville', state: 'OR', zip: '97031' },
   { street: '363 Amely Falls', city: 'Burns', state: 'OR', zip: '97055' },
   { street: '925 Howard Street', city: 'Aurora', state: 'OR', zip: '97442' },
+  { street: '735 SW 9th Ave. #110', city: 'Portland', state: 'OR', zip: '97205' },
+  { street: '614 SW 11th Ave', city: 'Portland', state: 'OR', zip: '97205' },
+  { street: '1221 SW Yamhill St Ste 100', city: 'Portland', state: 'OR', zip: '97205' },
+  { street: '7601 North Point Pkwy', city: 'Alpharetta', state: 'GA', zip: '30009' },
+  { street: '740 Rue Madora', city: 'Bear', state: 'DE', zip: '19701' },
+  { street: '100 Biddle Ave', city: 'Newark', state: 'DE', zip: '19702' },
+  { street: '808 Middleford Rd #5', city: 'Seaford', state: 'DE', zip: '19973' },
 ].map(address => Object.freeze(address)));
 const billingStateDirectory = {
-  OR: { label: 'Oregon / 俄勒冈州', addresses: OR_BILLING_ADDRESSES },
+  OR: { label: 'Oregon / 俄勒冈州', addresses: OR_BILLING_ADDRESSES.filter(address => address.state === 'OR') },
+  GA: { label: 'Georgia / 佐治亚州', addresses: OR_BILLING_ADDRESSES.filter(address => address.state === 'GA') },
+  DE: { label: 'Delaware / 特拉华州', addresses: OR_BILLING_ADDRESSES.filter(address => address.state === 'DE') },
 };
 const givenNames = ['James', 'Michael', 'Robert', 'David', 'William', 'John', 'Daniel', 'Matthew', 'Andrew', 'Joseph', 'Christopher', 'Ryan', 'Brian', 'Kevin', 'Jason', 'Eric', 'Mark', 'Thomas', 'Scott', 'Jeffrey', 'Mary', 'Jennifer', 'Linda', 'Patricia', 'Elizabeth', 'Barbara', 'Susan', 'Jessica', 'Sarah', 'Karen', 'Nancy', 'Lisa', 'Betty', 'Margaret', 'Sandra', 'Ashley', 'Kimberly', 'Emily', 'Donna', 'Michelle'];
 const familyNames = ['Smith', 'Johnson', 'Williams', 'Brown', 'Jones', 'Miller', 'Davis', 'Wilson', 'Anderson', 'Taylor', 'Thomas', 'Moore', 'Martin', 'Jackson', 'Thompson', 'White', 'Harris', 'Clark', 'Lewis', 'Walker', 'Hall', 'Allen', 'Young', 'King', 'Wright', 'Scott', 'Green', 'Baker', 'Adams', 'Nelson', 'Hill', 'Ramirez', 'Campbell', 'Mitchell', 'Roberts', 'Carter', 'Phillips', 'Evans', 'Turner', 'Parker'];
@@ -396,6 +405,7 @@ async function refreshPrivateResults() {
 }
 function mergeAdditionalResult(previous,payload,options,jobId) {
   const next={...previous};
+  if (payload.twoFactorKeyArchived !== undefined) next.twoFactorKeyArchived = payload.twoFactorKeyArchived;
   const keys={screenshot:'screenshotUrl',invoice:'invoiceFileName',cpa:'cpaJson','2fa':'twoFactorKey'};
   for(const option of options){
     if(!keys[option])continue;
@@ -412,6 +422,16 @@ const events = new EventSource('/api/events');
 events.onmessage = (event) => {
   const payload = JSON.parse(event.data);
   if (['job_started','row_payment_confirmed','row_cancelled','row_failed','row_succeeded','additional_finished','job_finished','job_failed'].includes(payload.type)) scheduleHistoryRefresh();
+  if (payload.summaryFailed) {
+    const warning = $('#history-warning');
+    warning.hidden = false;
+    warning.textContent = '可读任务记录写入失败，请检查磁盘空间和权限。';
+  }
+  if (payload.archiveFailed) {
+    const warning = $('#history-warning');
+    warning.hidden = false;
+    warning.textContent = '第 ' + (payload.index + 1) + ' 行历史保存异常，请保留原页面并立即导出结果。';
+  }
   if (payload.taskMode === 'renewal') {
     document.dispatchEvent(new CustomEvent('renewal-event',{detail:payload}));
     return;
@@ -684,7 +704,7 @@ async function startAdditional(index, option) {
   rowStates[index] = {...rowStates[index], additionalRunning:option,executionMode:'additional'};
   renderRows();
   try {
-    const response = await fetch('/api/jobs/additional', {method:'POST', headers:{'Content-Type':'application/json'},
+    const response = await fetch('/api/jobs/additional', {method:'POST', headers:await historyHeaders(), redirect:'error',
       body:JSON.stringify({option, rechargeType, row:{[profileField()]:row[profileField()], email:row.email, __uiIndex:index,
         ...(option==='2fa'&&row.mailAccess?{mailAccess:row.mailAccess}:{})},
         ...browserConnection(),
@@ -743,7 +763,7 @@ async function startJob(taskRows) {
   renderRows();
   $('#activity').textContent = '正在启动任务';
   try {
-    const response = await fetch('/api/jobs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(input)});
+    const response = await fetch('/api/jobs', {method:'POST', headers:await historyHeaders(), redirect:'error', body:JSON.stringify(input)});
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || '任务启动失败');
     activeResultAccess = {jobId:body.jobId, resultToken:body.resultToken};

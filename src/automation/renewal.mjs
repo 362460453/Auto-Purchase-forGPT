@@ -203,7 +203,6 @@ export async function payRenewalInvoice(billing, row, {
         return (await getTargets()).find(target => target.id === targetId && target.webSocketDebuggerUrl);
       }, Boolean, 45000, '待付账单的 Stripe 标签尚未打开');
       invoice = await connect(target.webSocketDebuggerUrl);
-      await invoice.command('Page.bringToFront');
       return await submitHostedRenewal(billing,invoice,row,invoiceDue,{readBilling,evaluate,wait,sleep,click,fill,step,onSubmit,onPaid});
     } finally {
       invoice?.close();

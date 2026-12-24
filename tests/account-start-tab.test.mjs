@@ -18,17 +18,20 @@ test('账号启动保留默认检测页，另开业务标签，充值和续费�
       active=true;
       return Response.json({code:0,data:{debug_port:'1234'}});
     }
-    calls.push([url,options.method]);
-    return Response.json({id:'new',webSocketDebuggerUrl:'ws://127.0.0.1:1234/devtools/page/new'});
+    assert.fail('不能通过旧接口打开前台标签');
   });
   const browser={
     getTargets:async()=>[{type:'page',id:'start',url:'https://start.adspower.net/?id=fixture&host=127.0.0.1:1234'}],
+    createChatGptTarget:async port=>{
+      calls.push(port);
+      return {id:'new',webSocketDebuggerUrl:'ws://127.0.0.1:1234/devtools/page/new'};
+    },
     connectCdp:async url=>{calls.push(url);throw new Error('测试止于连接新标签');},
   };
   const config={serialNumber:'99',apiBase:'http://127.0.0.1:50325'};
   await openAccount(config,browser,()=>{},new AbortController().signal);
   await startAdsPowerProfile(config);
-  assert.deepEqual(calls,['1','1',['http://127.0.0.1:1234/json/new?https://chatgpt.com/','PUT'],
+  assert.deepEqual(calls,['1','1','1234',
     'ws://127.0.0.1:1234/devtools/page/new','0',null]);
 });
 

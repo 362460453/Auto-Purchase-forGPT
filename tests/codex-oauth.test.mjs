@@ -199,6 +199,8 @@ test('CDP 驱动先监听再导航，回调本地拦截，兑换沿用 Profile �
   });
   await driver.open(flow, (url, id) => {received = claimCodexCallback(flow, url, id);});
   assert.equal(flow.targetId, 'own');
+  assert.equal(calls.find(c=>c.method==='Target.createTarget').params.background,true);
+  assert.equal(calls.some(c=>c.method==='Page.bringToFront'),false);
   const enableIndex = calls.findIndex(call => call.method === 'Fetch.enable');
   const navIndex = calls.findIndex(call => call.method === 'Page.navigate');
   assert.ok(enableIndex < navIndex);

@@ -32,7 +32,7 @@ function uiFixture() {
     localStorage:{getItem:() => null, setItem:() => {throw Error('不应写入设置');}},
     document:{querySelector:element, querySelectorAll:selector => selector === 'input[name="additionalOptions"]:checked' ? options : [],
       addEventListener(){}, createElement:() => ({textContent:'', click(){downloadedName=this.download;}})},
-    EventSource:class {}, loadRecentHistory(){}, scheduleHistoryRefresh(){}, rememberHistoryRows(){},
+    EventSource:class {}, historyHeaders:()=>({'Content-Type':'application/json','X-History-Key':'f'.repeat(64)}), loadRecentHistory(){}, scheduleHistoryRefresh(){}, rememberHistoryRows(){},
     fetch:async (url, init) => {
       if (url === '/api/logs') return {ok:true, json:async () => []};
       if (url === '/api/jobs') return {ok:true, json:async () => ({jobId:'fixture-job', resultToken:'fixture-token'})};
@@ -158,7 +158,7 @@ test('前端从对应批次私有接口取得 Key，完成事件不清空 Key，
   vm.runInContext("rows = [{email:'fixture@example.invalid', password:'fixture', adsPowerSerialNumber:'fixture'}]; rowStates.push({});", context);
   await vm.runInContext('startJob(rows)', context);
   context.payload = {jobId:'fixture-job', index:0, type:'post_purchase_progress',
-    twoFactorStatus:'pending', twoFactorKeyAvailable:true, message:'附加任务结果已更新'};
+    twoFactorStatus:'pending', twoFactorKeyAvailable:true, twoFactorKeyArchived:true, message:'附加任务结果已更新'};
   vm.runInContext('events.onmessage({data:JSON.stringify(payload)})', context);
   await vm.runInContext('refreshPrivateResults()', context);
   assert.equal(vm.runInContext('rowStates[0].twoFactorKey', context), 'JBSWY3DPEHPK3PXP');
@@ -170,7 +170,7 @@ test('前端从对应批次私有接口取得 Key，完成事件不清空 Key，
   await vm.runInContext('refreshPrivateResults()', context);
   const csv = vm.runInContext('JSON.stringify(buildResultsRows(rows, rowStates))', context);
   assert.ok(csv.includes('JBSWY3DPEHPK3PXP'));
-  assert.ok(csv.includes('已启用，Key 已保存'));
+  assert.ok(csv.includes('已启用，密钥已存入历史'));
   assert.ok(!elements.get('#activity').textContent.includes('JBSWY3DPEHPK3PXP'));
   assert.equal(vm.runInContext('canRetryRow(0)', context), false);
 });
@@ -544,4 +544,16 @@ test('MoreLogin 下载同一份通用模板，导入后请求独立的本机接�
   assert.equal(rows[0].moreLoginSerialNumber,'7');
   assert.equal(vm.runInContext('browserConnection().apiBase',context),'http://127.0.0.1:40000');
   assert.throws(()=>vm.runInContext("csvRows('adsPowerSerialNumber,email\\n7,fixture@example.invalid','morelogin')",context),/缺少字段/);
+});
+
+test('历史保存失败持续提醒，不能把仅在页面的密钥标为已存入历史',async()=>{
+  const {context,elements}=uiFixture();
+  vm.runInContext("rows=[{email:'fixture@example.invalid',adsPowerSerialNumber:'100'}];rowStates.push({});",context);
+  await vm.runInContext('startJob(rows)',context);
+  context.payload={jobId:'fixture-job',index:0,type:'post_purchase_progress',archiveFailed:true,
+    twoFactorStatus:'pending',twoFactorKeyAvailable:true,twoFactorKeyArchived:false};
+  vm.runInContext('events.onmessage({data:JSON.stringify(payload)})',context);
+  assert.equal(elements.get('#history-warning').hidden,false);
+  assert.match(elements.get('#history-warning').textContent,/立即导出/);
+  assert.match(vm.runInContext('twoFactorStatusText(rowStates[0])',context),/未存入历史/);
 });

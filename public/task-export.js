@@ -11,10 +11,14 @@ export function cpaStatusText(state = {}) {
 }
 
 export function twoFactorStatusText(state = {}) {
-  if (state.twoFactorStatus === 'completed') return state.twoFactorKey ? '已启用，Key 已保存' : '已启用，Key 待读取';
-  if (state.twoFactorStatus === 'already_enabled') return '原已启用，未取得 Key';
+  if (state.twoFactorStatus === 'already_enabled') return '原已启用，未取得密钥';
+  if (state.twoFactorKeyArchived === false) return '密钥未存入历史，请立即导出';
+  if (state.twoFactorKeyArchived && state.twoFactorStatus !== 'completed') return state.twoFactorStatus === 'failed'
+    ? '密钥已存入历史，启用未确认：' + (state.twoFactorError || '请检查账号设置') : '密钥已存入历史，待确认启用';
+  if (state.twoFactorStatus === 'completed') return state.twoFactorKeyArchived ? '已启用，密钥已存入历史'
+    : state.twoFactorKey ? '已启用，仅本页可用，请导出' : '已启用，密钥待读取';
   if (state.twoFactorStatus === 'failed') return `未完成：${state.twoFactorError || '请核对账号安全设置'}`;
-  if (state.twoFactorStatus === 'pending') return state.twoFactorKey ? 'Key 已保存，待确认启用' : '待处理';
+  if (state.twoFactorStatus === 'pending') return state.twoFactorKey ? '密钥仅本页可用，待确认启用' : '待处理';
   return state.additionalOptions?.includes('2fa') ? '待处理' : '未勾选';
 }
 

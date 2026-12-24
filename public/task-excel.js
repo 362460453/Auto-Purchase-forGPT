@@ -16,6 +16,10 @@ export async function loadExportScreenshot(url) {
   const response = await fetch(url, {cache:'no-store', redirect:'error', signal:AbortSignal.timeout(15000)});
   if (!response.ok) throw new Error('截图不可用');
   const bytes = new Uint8Array(await response.arrayBuffer());
+  return parseScreenshot(bytes);
+}
+
+export function parseScreenshot(bytes) {
   const signature = [137,80,78,71,13,10,26,10];
   if (bytes.length < 45 || bytes.length > 15 * 1024 * 1024
     || !signature.every((byte, index) => bytes[index] === byte)
@@ -38,12 +42,11 @@ export async function buildResultsWorkbook(rows, states, pendingSubscriptionType
   });
 }
 
-async function buildWorkbookWithScreenshots(records, states, {ExcelJS, loadScreenshot, sheetName, widths, imageHeading}) {
+async function buildWorkbookWithScreenshots(records, states, {ExcelJS, loadScreenshot, sheetName, widths, imageHeading, workbook = new ExcelJS.Workbook()}) {
   const screenshotStatusColumn = records[0].indexOf('截图状态') + 1;
   records[0].push(imageHeading);
   const imageColumn = records[0].length;
   records.slice(1).forEach(record => record.push(''));
-  const workbook = new ExcelJS.Workbook();
   const sheet = addTextSheet(workbook, records, sheetName, widths);
   let imageCount = 0;
   const missingImages = [];
@@ -89,14 +92,16 @@ export async function buildRenewalResultsExcel(rows, {ExcelJS = globalThis.Excel
   return encodeWorkbook(result);
 }
 
-export async function buildRenewalHistoryExcel(summary, columns, rows, {ExcelJS = globalThis.ExcelJS} = {}) {
-  if (!ExcelJS?.Workbook) throw exportError('Excel 导出组件未就绪，请检查本地服务');
+export async function buildHistoryExcel(summary, columns, rows, {renewal, states, loadScreenshot, ExcelJS = globalThis.ExcelJS}) {
+  if (!ExcelJS?.Workbook) throw exportError('表格组件未就绪，请检查本地服务');
   const workbook = new ExcelJS.Workbook();
   const asText = records => records.map(record => record.map(value => String(value ?? '')));
   addTextSheet(workbook, asText([['项目', '内容'], ...summary]), '批次信息', [22, 50]);
-  addTextSheet(workbook, asText([columns, ...rows]), '续费明细', [10, 18, 36, 24, 17, 60, 24]);
-  const {blob} = await encodeWorkbook({workbook});
-  return blob;
+  const result = await buildWorkbookWithScreenshots(asText([columns,...rows]), states, {
+    workbook, ExcelJS, loadScreenshot, sheetName:renewal?'续费明细':'充值明细', imageHeading:'账单截图',
+    widths:[10, 18, 36, 24, 17, 55, 24, 24, 32, 32, 32, 32, 38, 42, 34],
+  });
+  return encodeWorkbook(result);
 }
 
 function addTextSheet(workbook, records, sheetName, widths) {

@@ -39,7 +39,7 @@ function driver({failures=[],before='',paidOn=Infinity,dismissBillingPopup,bill=
   let paymentClicked=false, checks=0;
   const steps=[],delays=[];
   let opens=0, documentVersion=1, invoiceOpen=false;
-  const form={command:async()=>{},close:()=>{}};
+  const form={command:async method=>assert.notEqual(method,'Page.bringToFront'),close:()=>{}};
   const billing={command:async method=>{
     if(method==='Target.getTargetInfo')return {targetInfo:{targetId:'billing'}};
     if(method==='Target.closeTarget')invoiceOpen=false;

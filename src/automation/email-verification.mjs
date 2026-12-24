@@ -1,3 +1,4 @@
+import {preparePageInput} from './page-focus.mjs';
 const MAIL_ORIGIN = 'https://mail2.ap1x.xyz';
 const emailPattern = /[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 export class EmailVerificationError extends Error {}
@@ -163,7 +164,7 @@ export async function verifyEmailChallenge(driver, row, requestedAt) {
 }
 
 export function createEmailVerificationDriver({page,debugPort,isActive,onStep,readAuthenticator,connectCdp,getTargets,evaluate,mouseClick,typeWithKeyboard,clearFocusedField,dispatchKey,sleep}) {
-  let mailPage,targetId,authTargetId;
+  let mailPage,targetId;
   const active=()=>{if(!isActive())throw Error('任务已结束');};
   const inspect=(target,fn,args)=>evaluate(target,`(${fn.toString()})(...${JSON.stringify(args)})`,false,3000);
   const command=async(target,method,args)=>{
@@ -174,8 +175,8 @@ export function createEmailVerificationDriver({page,debugPort,isActive,onStep,re
     auth:async(email,action)=>(await inspect(page,inspectEmailChallenge,[email,action]).catch(()=>null))||{stage:'unavailable'},
     mail:async(email,action,id)=>(await inspect(mailPage,inspectMailbox,[email,action,id]).catch(()=>null))||{stage:'unavailable'},
     async open(){
-      active();const {targetInfo}=await command(page,'Target.getTargetInfo');authTargetId=targetInfo.targetId;
-      const created=await command(page,'Target.createTarget',{url:'about:blank',...(targetInfo.browserContextId?{browserContextId:targetInfo.browserContextId}:{})});targetId=created.targetId;
+      active();const {targetInfo}=await command(page,'Target.getTargetInfo');
+      const created=await command(page,'Target.createTarget',{url:'about:blank',background:true,...(targetInfo.browserContextId?{browserContextId:targetInfo.browserContextId}:{})});targetId=created.targetId;
       while(isActive()){
         const target=(await getTargets(debugPort).catch(()=>[])).find(t=>t.id===targetId&&t.webSocketDebuggerUrl);
         if(target){mailPage=await connectCdp(target.webSocketDebuggerUrl).catch(()=>null);if(mailPage)break;}await sleep(250);
@@ -184,7 +185,7 @@ export function createEmailVerificationDriver({page,debugPort,isActive,onStep,re
       const navigation=await command(mailPage,'Page.navigate',{url:MAIL_ORIGIN+'/'});
       if(navigation?.errorText)throw new EmailVerificationError('邮箱读取网站导航失败，请检查该 Profile 的网络');
     },
-    async activate(side){active();await command(page,'Target.activateTarget',{targetId:side==='mail'?targetId:authTargetId});},
+    async activate(side){active();await preparePageInput(side==='mail'?mailPage:page);},
     click:(side,point)=>{active();return mouseClick(side==='mail'?mailPage:page,point);},
     scroll:(side,state)=>{active();return(side==='mail'?mailPage:page).command('Input.dispatchMouseEvent',{type:'mouseWheel',x:Math.max(1,Math.min(state.viewport.width-20,state.point.x)),y:state.viewport.height/2,deltaX:0,deltaY:state.point.y<0?-300:300});},
     async chooseProvider(){

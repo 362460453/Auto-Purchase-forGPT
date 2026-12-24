@@ -1,3 +1,4 @@
+import { preparePageInput } from './page-focus.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import { startAdsPowerProfile, stopAdsPowerProfile } from './adspower.mjs';
@@ -189,15 +190,15 @@ async function connectChatGptPage(debugPort, options = {}) {
   if (options.rechargeType === 'bit') return connectFingerprintChatGptPage(debugPort, options.onStep);
   const targets = await getTargets(debugPort);
   let target;
-  if (options.activate) target = preferredChatGptTarget(targets);
+  if (options.preferExactHome) target = preferredChatGptTarget(targets);
   else {
     const chatPages = targets.filter((item) => item.type === 'page' && /chatgpt\.com/i.test(item.url || ''));
     target = (options.preferHome && chatPages.find(isChatGptHomeTarget)) || chatPages[0];
   }
   target ||= targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
   if (!target?.webSocketDebuggerUrl) throw new Error('浏览器没有可控制的页面');
-  const page = await connectCdp(target.webSocketDebuggerUrl);
-  return options.activate ? activateChatGptPage(page, options.onStep) : page;
+  if (options.rechargeType === 'google-incognito') return connectCdp(target.webSocketDebuggerUrl);
+  return connectTaskPage(target.webSocketDebuggerUrl);
 }
 
 async function connectFingerprintChatGptPage(debugPort, onStep = () => {}, name = '比特') {
@@ -209,31 +210,37 @@ async function connectFingerprintChatGptPage(debugPort, onStep = () => {}, name 
   let target = preferredChatGptTarget(targets);
   if (!target) {
     onStep(`在当前${name}窗口新建 ChatGPT 标签`);
-    const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`, {signal:taskWaitScope.getStore()?.signal});
-    const endpoint = response.ok ? await response.json() : null;
-    if (!endpoint?.webSocketDebuggerUrl) throw new Error(`${browserName}未返回可用的标签创建接口`);
-    const browser = await connectCdp(endpoint.webSocketDebuggerUrl);
-    let targetId;
-    try {
-      ({targetId} = await browser.command('Target.createTarget', {url:'https://chatgpt.com/'}));
-    } finally {
-      browser.close();
-    }
-    if (!targetId) throw new Error(`${browserName}未返回新建 ChatGPT 标签标识`);
-    target = await waitForValue(async () => (await listTargets())?.find(item => item.id === targetId && item.webSocketDebuggerUrl),
-      Boolean, CHECKOUT_WAIT_MILLISECONDS, '新建的 ChatGPT 标签尚不可控制');
+    target = await createChatGptTarget(debugPort, browserName);
   }
-
-  return activateChatGptPage(await connectCdp(target.webSocketDebuggerUrl), onStep);
+  return connectTaskPage(target.webSocketDebuggerUrl);
 }
 
-// 后台标签可能暂停加载首页入口。只激活当前窗口内选定的标签，确认可见后再检查登录。
-async function activateChatGptPage(page, onStep = () => {}) {
+// 账号和指纹浏览器缺少业务页时，共用后台新建逻辑，保留客户端检测页，只认本次返回的标签。
+async function createChatGptTarget(debugPort, browserName = '浏览器') {
+  const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`, {signal:taskWaitScope.getStore()?.signal,redirect:'error'});
+  const endpoint = response.ok ? await response.json() : null;
+  if (!endpoint?.webSocketDebuggerUrl) throw new Error(`${browserName}未返回可用的标签创建接口`);
+  const ws = new URL(endpoint.webSocketDebuggerUrl);
+  if (ws.origin !== 'ws://127.0.0.1:' + debugPort || !ws.pathname.startsWith('/devtools/browser/')) {
+    throw new Error('调试地址与当前窗口不一致');
+  }
+  const browser = await connectCdp(ws.href);
+  let targetId;
   try {
-    await page.command('Page.bringToFront');
-    await waitForValue(() => evaluate(page, 'document.visibilityState === "visible"').catch(() => false),
-      Boolean, CHECKOUT_WAIT_MILLISECONDS, '目标标签尚未切到前台');
-    onStep('已切到 ChatGPT 标签');
+    ({targetId} = await browser.command('Target.createTarget', {url:'https://chatgpt.com/',background:true}));
+  } finally {
+    browser.close();
+  }
+  if (!targetId) throw new Error(`${browserName}未返回新建 ChatGPT 标签标识`);
+  return waitForValue(async () => (await getTargets(debugPort).catch(() => []))
+    .find(item => item.type === 'page' && item.id === targetId && item.webSocketDebuggerUrl),
+    Boolean, CHECKOUT_WAIT_MILLISECONDS, '新建的 ChatGPT 标签尚不可控制');
+}
+
+async function connectTaskPage(address) {
+  const page = await connectCdp(address);
+  try {
+    await preparePageInput(page);
     return page;
   } catch (error) {
     page.close();
@@ -1052,7 +1059,7 @@ async function verifyPurchaseAccount(page, debugPort, row, onStep, onStatus) {
     const target = await waitForValue(async () => (await getTargets(debugPort)).find(item => item.id === targetId)?.webSocketDebuggerUrl,
       Boolean, ROW_TIMEOUT_MILLISECONDS, '账号核对页尚未就绪');
     account = await connectCdp(target);
-    let notified = false, previous = '';
+    let notified = false, slow = false, previous = '';
     const started = Date.now();
     await waitForValue(async () => {
       const state = await readAdsPowerLoginState(account).catch(error => {
@@ -1066,11 +1073,13 @@ async function verifyPurchaseAccount(page, debugPort, row, onStep, onStatus) {
         return true;
       }
       previous = actual;
-      // 慢加载仅提示人工检查，仍按本行原截止时间等待，人工确认不能跳过匹配。
-      if (!notified && (state?.manualVerification || Date.now() - started >= 8000)) {
+      // 加载慢只记进度，不能据此切换窗口。需要人工验证时提示一次，仍须通过原邮箱核对。
+      if (!notified && (state?.manualVerification || state?.emailVerification || state?.hasPasswordInput)) {
         notified = true;
-        await account.command('Page.bringToFront');
-        onStatus('暂未读到唯一的登录邮箱，请检查账号设置页并完成人工验证，核对通过前不会填卡');
+        onStatus('请在账号设置标签完成人工验证，核对通过前不会填卡');
+      } else if (!notified && !slow && Date.now() - started >= 8000) {
+        slow = true;
+        onStep('正在后台等待账号设置页显示唯一登录邮箱，核对通过前不会填卡');
       }
       return false;
     }, Boolean, ROW_TIMEOUT_MILLISECONDS, '未能核对登录邮箱', 500);
@@ -1078,7 +1087,6 @@ async function verifyPurchaseAccount(page, debugPort, row, onStep, onStatus) {
   } finally {
     account?.close();
     await page.command('Target.closeTarget', {targetId}).catch(() => {});
-    await page.command('Page.bringToFront').catch(() => {});
   }
 }
 
@@ -2055,7 +2063,7 @@ async function ensureHomePageForBillingProof(page, debugPort, onStep = () => {})
       return { page, extra: null };
     }
     onStep('ChatGPT 首页已打开，立即查找左下角头像');
-    const homePage = await connectCdp(homeTarget.webSocketDebuggerUrl);
+    const homePage = await connectTaskPage(homeTarget.webSocketDebuggerUrl);
     await homePage.command('Page.enable').catch(() => {});
     await homePage.command('Runtime.enable').catch(() => {});
     return { page: homePage, extra: homePage };
@@ -2077,7 +2085,6 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
   const homePage = attached.page;
   try {
     // Billing 与 2FA 共用 Settings；支持独立设置页及用户截图中的弹窗，已打开时直接复用。
-    await homePage.command('Page.bringToFront');
     if (await readSettingsPageState(homePage).catch(() => false)) return attached;
     onStep('等待首页左下角头像加载，与整行任务共享剩余时间，出现后立即继续');
     const validPoint = state => Boolean(state?.point) && state.point.x >= 0 && state.point.x <= state.viewport.width
@@ -2205,7 +2212,6 @@ async function openAccountSettings(page, debugPort, onStep = () => {}) {
 async function navigateToBillingProof(page, onStep) {
   onStep('直接打开账单页准备截图');
   const url = 'https://chatgpt.com/settings/billing';
-  await page.command('Page.bringToFront');
   const navigation = await page.command('Page.navigate', {url}).catch(() => null);
   if (!navigation?.frameId || (navigation.errorText && navigation.errorText !== 'net::ERR_ABORTED')) return false;
   const started = Date.now();
@@ -2355,7 +2361,6 @@ async function captureAccountBillingProof(page, { email, debugPort, purchasedAmo
 }
 
 async function downloadHostedInvoice(browser, invoicePage, onStep) {
-  await invoicePage.command('Page.bringToFront');
   onStep('点击下载发票，等待完整 PDF 下载');
   const proof = await downloadInvoicePdf(browser,invoicePage,{
     read:()=>evaluate(invoicePage,`(${inspectInvoiceDownload.toString()})()`),
@@ -2399,8 +2404,8 @@ async function captureAccountInvoice(page, {debugPort}, onStep = () => {}) {
       if(t.type!=='page'||previous.has(t.id))return false;
       try{const u=new URL(t.url);return u.origin===expected.origin&&u.pathname===expected.pathname;}catch{return false;}
     }),Boolean,45000,'最新交易的 Stripe 发票页面尚未打开');
-    targetId=target.id;invoicePage=await connectCdp(target.webSocketDebuggerUrl);
-    await invoicePage.command('Page.enable');await invoicePage.command('Page.bringToFront');
+    targetId=target.id;invoicePage=await connectTaskPage(target.webSocketDebuggerUrl);
+    await invoicePage.command('Page.enable');
     const response=await fetch(`http://127.0.0.1:${debugPort}/json/version`,{signal:taskWaitScope.getStore()?.signal});
     const endpoint=await response.json();browser=await connectCdp(endpoint.webSocketDebuggerUrl);
     stage='下载发票 PDF';
@@ -2440,7 +2445,7 @@ async function configureAccountTwoFactor(page, context, onStep, onProgress) {
       read, now: Date.now, sleep, onStep, isActive: context.isActive,
       verifyEmail: requestedAt => verifyEmailChallenge(createEmailVerificationDriver({
         page:securityPage, debugPort:context.debugPort, isActive:context.isActive, onStep, readAuthenticator:read,
-        connectCdp, getTargets, evaluate, mouseClick, typeWithKeyboard, clearFocusedField, dispatchKey, sleep,
+        connectCdp:connectTaskPage, getTargets, evaluate, mouseClick, typeWithKeyboard, clearFocusedField, dispatchKey, sleep,
       }), context.row, requestedAt),
       click: point => mouseClick(securityPage, point),
       scroll: state => securityPage.command('Input.dispatchMouseEvent', {
@@ -2656,7 +2661,7 @@ async function fillLoginIfNeeded(page, row, onStatus, rechargeType, debugPort, i
 async function openChatGptAndPreparePayment(profile, row, product, selection, onStatus, onPlans, onStep, proofContext = {}) {
   const adsMode = proofContext.rechargeType !== 'google-incognito';
   const page = await connectChatGptPage(profile.debugPort, {
-    rechargeType:proofContext.rechargeType, activate:adsMode, onStep,
+    rechargeType:proofContext.rechargeType, preferExactHome:adsMode, onStep,
   });
   try {
     await page.command('Page.enable');
@@ -2857,7 +2862,7 @@ async function runPostPurchaseActions(page, profile, row, proofContext, onStep, 
       }, onStep), onStep, {
         exportCpa: onProgress => exportCodexCredential(createCodexDriver({
           manager:page, debugPort:profile.debugPort, isActive:proofContext.isActive, onStep, onVerification:onStatus, browserName,
-          connectCdp, getTargets, evaluate, mouseClick, clearFocusedField, typeWithKeyboard, dispatchKey, sleep,
+          connectCdp:connectTaskPage, getTargets, evaluate, mouseClick, clearFocusedField, typeWithKeyboard, dispatchKey, sleep,
         }), row, onProgress),
         downloadInvoice: proofContext.downloadInvoice || (() => captureAccountInvoice(page, {debugPort:profile.debugPort}, onStep)),
         setupTwoFactor: onProgress => configureAccountTwoFactor(page, { ...proofContext, row, debugPort: profile.debugPort, browserName }, onStep, onProgress),
@@ -2949,7 +2954,7 @@ export async function runAdditionalJob({jobId, row, renewalMode = false, option,
       throw error;
     });
     if (!active) { await stop(); throw new Error(ROW_TIMEOUT_MESSAGE); }
-    page = await connectChatGptPage(profile.debugPort, {preferHome:true, activate:checkOnly, rechargeType, onStep:step});
+    page = await connectChatGptPage(profile.debugPort, {preferHome:true, preferExactHome:checkOnly, rechargeType, onStep:step});
     if (!active) { page.close(); throw new Error(ROW_TIMEOUT_MESSAGE); }
     await page.command('Page.enable');
     await page.command('Runtime.enable');
@@ -3068,7 +3073,7 @@ export async function runRenewalBatch({rows, renewal, additionalOptions, concurr
       }).then(response=>response.json())).webSocketDebuggerUrl;
       browser = await connectCdp(ws);
       const result = await payRenewalInvoice(billing,row,{
-        browser,getTargets:()=>getTargets(profile.debugPort),connect:connectCdp,evaluate,wait:waitForValue,sleep,click:mouseClick,step,
+        browser,getTargets:()=>getTargets(profile.debugPort),connect:connectTaskPage,evaluate,wait:waitForValue,sleep,click:mouseClick,step,
         dismissBillingPopup,
         fill:(client,selector,value,label)=>focusAndType(client,selector,value,{label,normalize:normalizeDigits,intervalMilliseconds:110}),
         onSubmit:()=>{assertTaskActive();submitted=true;},
@@ -3327,5 +3332,5 @@ export async function runUpgradeJob({
 
 // 账号页只共享窗口通信、操作和登录状态读取，不调用充值或续费任务。
 export const accountBrowser = {
-  runWithTaskBudget, connectCdp, getTargets, readAdsPowerLoginState, evaluate, mouseClick, typeAccountEmail, clearFocusedField, dispatchKey,
+  runWithTaskBudget, connectCdp, createChatGptTarget, getTargets, readAdsPowerLoginState, evaluate, mouseClick, typeAccountEmail, clearFocusedField, dispatchKey,
 };

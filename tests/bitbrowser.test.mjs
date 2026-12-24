@@ -1,3 +1,4 @@
+import {preparePageInput} from '../src/automation/page-focus.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {AsyncLocalStorage} from 'node:async_hooks';
@@ -11,16 +12,16 @@ const runnerSource = (await readFile(new URL('../src/automation/gpt-upgrade.mjs'
 function tabFixture(overrides) {
   let elapsed = 0;
   const context = vm.createContext({
-    AsyncLocalStorage, URL, Date:{now:()=>elapsed}, setTimeout:(fn, delay)=>{elapsed+=delay;fn();}, ...overrides,
+    preparePageInput, AsyncLocalStorage, URL, Date:{now:()=>elapsed}, setTimeout:(fn, delay)=>{elapsed+=delay;fn();}, ...overrides,
   });
   vm.runInContext(runnerSource,context);
   return context;
 }
 
-test('比特窗口优先接续 ChatGPT 首页并切到前台，等待标签可见后才返回', async () => {
+test('比特窗口优先接续真实首页，只设置标签内的输入焦点', async () => {
   const calls = [];
   const page = {command:async name=>calls.push(name)};
-  let listReads = 0, visibilityReads = 0;
+  let listReads = 0;
   const context = tabFixture();
   context.getTargets = async () => {
     if (++listReads === 1) throw Error('窗口仍在打开');
@@ -31,9 +32,8 @@ test('比特窗口优先接续 ChatGPT 首页并切到前台，等待标签可�
     ];
   };
   context.connectCdp = async address=>{calls.push(address);return page;};
-  context.evaluate = async () => { calls.push('visibility'); return ++visibilityReads === 2; };
   assert.equal(await context.connectChatGptPage(51234,{rechargeType:'bit'}),page);
-  assert.deepEqual(calls,['home','Page.bringToFront','visibility','visibility']);
+  assert.deepEqual(calls,['home','Emulation.setFocusEmulationEnabled']);
 });
 
 test('比特窗口无 ChatGPT 时新建自己的标签，不复用工作台或其他页面', async () => {
@@ -41,7 +41,7 @@ test('比特窗口无 ChatGPT 时新建自己的标签，不复用工作台或�
   const page = {command:async name=>calls.push(name)};
   const network = async url => {
     assert.match(url,/\/json\/version$/);
-    return {ok:true,json:async()=>({webSocketDebuggerUrl:'browser-session'})};
+    return {ok:true,json:async()=>({webSocketDebuggerUrl:'ws://127.0.0.1:51234/devtools/browser/session'})};
   };
   const context = tabFixture({fetch:network});
   context.getTargets = async () => [
@@ -50,9 +50,10 @@ test('比特窗口无 ChatGPT 时新建自己的标签，不复用工作台或�
   ];
   context.connectCdp = async address => {
     calls.push(address);
-    if (address === 'browser-session') return {
+    if (address === 'ws://127.0.0.1:51234/devtools/browser/session') return {
       command:async (name, params)=>{
         assert.equal(name,'Target.createTarget');
+        assert.equal(params.background,true);
         assert.equal(params.url,'https://chatgpt.com/');
         opened.push({id:'new-tab',url:params.url,type:'page',webSocketDebuggerUrl:'new-page'});
         return {targetId:'new-tab'};
@@ -64,7 +65,7 @@ test('比特窗口无 ChatGPT 时新建自己的标签，不复用工作台或�
   };
   context.evaluate = async () => true;
   assert.equal(await context.connectChatGptPage(51234,{rechargeType:'bit',preferHome:true}),page);
-  assert.deepEqual(calls,['browser-session','browser session closed','new-page','Page.bringToFront']);
+  assert.deepEqual(calls,['ws://127.0.0.1:51234/devtools/browser/session','browser session closed','new-page','Emulation.setFocusEmulationEnabled']);
   assert.equal(opened.length,1);
 });
 

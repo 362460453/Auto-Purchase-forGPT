@@ -95,3 +95,17 @@ test('最近任务详情按批次和原行号显示完整卡号，旧批次保�
   assert.equal(nodes.get('#history-profile-heading').textContent,'AdsPower 编号');
   assert.deepEqual(details()[1], [9,'103','legacy@example.invalid','—','已完成']);
 });
+
+test('浏览器重开后使用一致的凭据，存储被禁用时先阻止启动，不能生成临时凭据执行',async()=>{
+  const source=(await readFile(new URL('../public/task-history.js',import.meta.url),'utf8')).replace(/^export /gm,'');
+  const saved=new Map();
+  async function open(allow){
+    const c=vm.createContext({crypto, navigator:{locks:{request:(_name,fn)=>fn()}},
+      localStorage:{getItem:key=>saved.get(key)??null,setItem:(key,value)=>{if(allow)saved.set(key,value);}}});
+    return vm.runInContext(source+'\nhistoryHeaders()',c);
+  }
+  await assert.rejects(open(false),/任务未启动/);
+  const a=await open(true),b=await open(true);
+  assert.match(a['X-History-Key'],/^[a-f0-9]{64}$/);
+  assert.equal(a['X-History-Key'],b['X-History-Key']);
+});

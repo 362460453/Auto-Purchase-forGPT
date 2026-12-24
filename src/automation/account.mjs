@@ -1,3 +1,4 @@
+import {preparePageInput} from './page-focus.mjs';
 import {setTimeout as wait} from 'node:timers/promises';
 import {startAdsPowerProfile,stopAdsPowerProfile} from './adspower.mjs';
 import {getMoreLoginActivePort, moreLoginConnection, readMoreLoginEmail, startMoreLoginProfile, stopMoreLoginProfile, validMoreLoginSerial} from './morelogin.mjs';
@@ -103,7 +104,7 @@ const prompts = {
   not_signed_in:'请在对应窗口登录',
   session_expired:'会话已过期，请在对应窗口重新登录',
   login_again:'请在对应窗口重新登录',
-  check_verification:'请在对应窗口完成安全验证',
+  check_verification:'请切到对应窗口的登录标签完成安全验证',
   invalid_code:'验证码有误，请在对应窗口核对',
   invalid_credentials:'登录资料有误，请在对应窗口核对',
 };
@@ -294,7 +295,7 @@ export async function monitorAccount(page, {signal, report, browser, pause=wait,
       prompt = prompts[error.code];
       if (!prompt && !navigationInterrupted(error)) throw error;
     }
-    if (manual && prompt === prompts.not_signed_in) prompt = '请在对应窗口完成登录和验证';
+    if (manual && prompt === prompts.not_signed_in) prompt = '请切到对应窗口的登录标签完成登录和验证';
     if (!manual && prompt === prompts.not_signed_in) {
       const entry = await browser.evaluate(page,'(' + inspectEntry.toString() + ')()')
         .catch(error=>{
@@ -392,18 +393,13 @@ export async function openAccount(config, browser, report, signal, onWindow = ()
     inUseAccountPorts.add(port);
     occupiedPort = port;
     failure = '连接对应窗口失败，请确认窗口仍打开';
-    let target = accountTarget(await browser.getTargets(port));
-    if (!target) {
-      const response = await fetch('http://127.0.0.1:' + port + '/json/new?https://chatgpt.com/', {method:'PUT',signal,redirect:'error'});
-      if (!response.ok) throw new Error();
-      target = await response.json();
-    }
+    const target = accountTarget(await browser.getTargets(port)) || await browser.createChatGptTarget(port);
     // 锁定该编号的本机端口和标签，登录跳转期间不切到别的窗口。
     const ws = new URL(target.webSocketDebuggerUrl);
     if (ws.origin !== 'ws://127.0.0.1:' + port || ws.pathname !== '/devtools/page/' + target.id) return '调试标签与窗口不匹配，已停止';
     page = await browser.connectCdp(ws.href);
     if (await activePort(options) !== port) return '窗口已变更，请重新核对';
-    await page.command('Page.bringToFront');
+    await preparePageInput(page);
     failure = '登录页连接已断开，请重新打开核对';
     if (config.email) {
       const reason = await submitAccountEmail(page,{email:config.email,signal,report,browser});
@@ -428,6 +424,7 @@ async function confirmAccount(config, {port,endpoint}, browser, signal, report) 
     signal.throwIfAborted();
     page = await browser.connectCdp(endpoint);
     signal.addEventListener('abort',disconnect,{once:true});
+    await preparePageInput(page);
     const reason = await monitorAccount(page,{signal,report,browser,manual:Boolean(config.email)});
     if (reason) return reason;
     // 关窗前再次核对编号和端口。提前关窗或窗口被替换都不能触发关闭指令。

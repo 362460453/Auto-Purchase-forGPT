@@ -1,5 +1,5 @@
 import {parseCsv} from './csv.js';
-import {loadRecentHistory,rememberHistoryRows} from './task-history.js';
+import {loadRecentHistory,rememberHistoryRows,historyHeaders} from './task-history.js';
 import {buildRenewalResultsExcel} from './task-excel.js';
 import { BROWSER_SERIAL_COLUMN, browserConnection, browserSupportsAllPages, selectedBrowser, setBrowserSelectionBusy } from './browser-selection.js';
 
@@ -284,7 +284,7 @@ async function startBatch(candidates, resume = false) {
   try {
     const settings=JSON.parse(localStorage.getItem('gpt-upgrade-settings')||'{}');
     const connection=browserConnection(rechargeType,settings);
-    const response=await fetch('/api/renewals',{method:'POST',headers:{'Content-Type':'application/json'},
+    const response=await fetch('/api/renewals',{method:'POST',headers:await historyHeaders(),redirect:'error',
       body:JSON.stringify({rows:submitted,options:selected,concurrency:Number(concurrency.value),rechargeType,...connection})});
     const data=await response.json();
     if(!response.ok)throw new Error(data.error||'续费任务未启动');

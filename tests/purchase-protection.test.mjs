@@ -36,19 +36,21 @@ test('账号核对慢加载不中断，不符直接拦截，读不到不放行�
   for(const actual of [row.email,'other@example.invalid',null]){
     const c=fixture(),closed=[],messages=[];
     const page={command:async(method,p)=>{
+      assert.notEqual(method,'Page.bringToFront');
       if(method==='Target.createTarget') return {targetId:'new'};
       if(method==='Target.closeTarget') closed.push(p.targetId);
       return {targetInfo:{browserContextId:'same'}};
     }};
     c.getTargets=async()=>[{id:'new',webSocketDebuggerUrl:'test'}];
-    c.connectCdp=async()=>({command:async()=>{},close(){}});
+    c.connectCdp=async()=>({command:async method=>assert.notEqual(method,'Page.bringToFront'),close(){}});
     c.readAdsPowerLoginState=async()=>({ready:true});
     c.evaluate=async()=>c.Date.now()>=10000 ? actual:null;
     const run=()=>c.runWithTaskBudget(()=>c.verifyPurchaseAccount(page,1,row,x=>messages.push(x),x=>messages.push(x)),()=>true,15000);
     if (actual===row.email) await run();
     else await assert.rejects(run,actual?/导入邮箱不一致/:/超过 10 分钟/);
     assert.deepEqual(closed,['new']);
-    assert.equal(messages.filter(x=>x.includes('人工验证')).length,1);
+    assert.equal(messages.filter(x=>x.includes('后台等待')).length,1);
+    assert.equal(messages.filter(x=>x.includes('人工验证')).length,0);
     assert.doesNotMatch(messages.join(''),/@/);
   }
   await assert.rejects(fixture().verifyPurchaseAccount({},1,{...row,cardNumber:'1.234E+15'}),/格式异常/);

@@ -1,3 +1,4 @@
+import {preparePageInput} from '../src/automation/page-focus.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {AsyncLocalStorage} from 'node:async_hooks';
@@ -10,7 +11,7 @@ const source = (await readFile(new URL('../src/automation/gpt-upgrade.mjs',impor
 
 function fixture() {
   let clock = 0;
-  const context = vm.createContext({...login, AsyncLocalStorage, URL, Date:{now:()=>clock},
+  const context = vm.createContext({...login, preparePageInput, AsyncLocalStorage, URL, Date:{now:()=>clock},
     setTimeout:(fn,ms)=>{clock+=ms;fn();}});
   vm.runInContext(source,context);
   return context;
@@ -47,15 +48,14 @@ function inspect(buttons, options) {
   return vm.runInNewContext(`(${login.inspectLoginPage})(${JSON.stringify(login.LOGIN_SELECTORS)})`,home(buttons,options));
 }
 
-test('充值优先激活真实首页，标签可见后才返回',async()=>{
+test('充值优先连接真实首页，后台操作不置顶窗口',async()=>{
   const ctx=fixture(), calls=[];
   ctx.getTargets=async()=>['https://example.invalid/chatgpt.com','https://chatgpt.com/plans','https://chatgpt.com/']
     .map((url,index)=>({type:'page',url,webSocketDebuggerUrl:String(index)}));
   const page={command:async name=>calls.push(name)};
   ctx.connectCdp=async addr=>{calls.push(addr);return page;};
-  ctx.evaluate=async (_,expr)=>{assert.match(expr,/visibilityState/);calls.push('检查可见');return calls.length===4;};
-  assert.equal(await ctx.connectChatGptPage(1,{activate:true}),page);
-  assert.deepEqual(calls,['2','Page.bringToFront','检查可见','检查可见']);
+  assert.equal(await ctx.connectChatGptPage(1,{preferExactHome:true}),page);
+  assert.deepEqual(calls,['2','Emulation.setFocusEmulationEnabled']);
 });
 
 test('无头像时独立升级入口可确认首页，优先右上角，保留两种优惠入口',()=>{
