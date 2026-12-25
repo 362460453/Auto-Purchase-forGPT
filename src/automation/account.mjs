@@ -137,7 +137,9 @@ export function inspectEmailStep(expected) {
   const login = location.origin === 'https://chatgpt.com' && location.pathname === '/auth/login'
     || location.origin === 'https://auth.openai.com' && /^\/(?:log-in|login)\/?$/.test(location.pathname);
   const auth = location.origin === 'https://auth.openai.com';
-  if ((!home && !login && !auth) || document.visibilityState !== 'visible') return {};
+  // 隐藏时只检查是否已回到首页，不向隐藏表单输入。
+  if (document.visibilityState !== 'visible') return home ? {home:true} : {};
+  if (!home && !login && !auth) return {};
 
   const visible = node=>node.getClientRects().length > 0 && getComputedStyle(node).visibility === 'visible';
   const shown = (scope,selector)=>[...scope.querySelectorAll(selector)].filter(visible);
@@ -276,8 +278,9 @@ export async function submitAccountEmail(page, {email,signal,report,browser,paus
 
 function hasHomeAvatar(state) {
   // 仅升级入口或套餐文字不足以证明已登录。接受明确的个人菜单和折叠侧栏头像。
-  return state?.origin === 'https://chatgpt.com' && state.path === '/' &&
-    loginStateKind(state) === 'home' && state.profile?.point?.priority > 0;
+  if (state?.origin !== 'https://chatgpt.com' || state.path !== '/' || !(state.profile?.point?.priority > 0)) return false;
+  // 人工验证期间允许切走，仍需通过原有登录、失效弹窗和验证状态检查。
+  return loginStateKind(state.hiddenProfileHome ? {...state,home:true} : state) === 'home';
 }
 
 export async function monitorAccount(page, {signal, report, browser, pause=wait, manual=false}) {
@@ -399,6 +402,10 @@ export async function openAccount(config, browser, report, signal, onWindow = ()
     if (ws.origin !== 'ws://127.0.0.1:' + port || ws.pathname !== '/devtools/page/' + target.id) return '调试标签与窗口不匹配，已停止';
     page = await browser.connectCdp(ws.href);
     if (await activePort(options) !== port) return '窗口已变更，请重新核对';
+    // 账号需要人工接手，核对窗口后仅切换一次，保留默认检测页。
+    failure = '无法切到对应的登录标签';
+    await page.command('Page.bringToFront');
+    // 并发窗口或切换应用会让自动输入失焦，输入连接释放后交还真实焦点。
     await preparePageInput(page);
     failure = '登录页连接已断开，请重新打开核对';
     if (config.email) {
@@ -424,7 +431,6 @@ async function confirmAccount(config, {port,endpoint}, browser, signal, report) 
     signal.throwIfAborted();
     page = await browser.connectCdp(endpoint);
     signal.addEventListener('abort',disconnect,{once:true});
-    await preparePageInput(page);
     const reason = await monitorAccount(page,{signal,report,browser,manual:Boolean(config.email)});
     if (reason) return reason;
     // 关窗前再次核对编号和端口。提前关窗或窗口被替换都不能触发关闭指令。

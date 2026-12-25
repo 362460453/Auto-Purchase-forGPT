@@ -71,3 +71,33 @@ test('启动响应丢失时仅复查原编号，端口变化则不操作页面',
   assert.equal(requests.length,5);
   assert.equal(actions,0);
 });
+
+test('账号仅在启动时激活已核对的登录标签，切走后仍能确认头像',async t=>{
+  const {monitorAccount}=await import('../src/automation/account.mjs');
+  const {inspectLoginPage,LOGIN_SELECTORS}=await import('../src/automation/login-state.mjs');
+  const {runInNewContext}=await import('node:vm');
+  const commands=[];
+  const page={command:async name=>commands.push(name),close(){}};
+  t.mock.method(globalThis,'fetch',async()=>Response.json({code:0,data:{status:'Active',debug_port:'2234'}}));
+  const browser={
+    getTargets:async()=>[{type:'page',url:'https://start.adspower.net/'},
+      {type:'page',url:'https://chatgpt.com/',id:'chat',webSocketDebuggerUrl:'ws://127.0.0.1:2234/devtools/page/chat'}],
+    connectCdp:async url=>{assert.equal(url,'ws://127.0.0.1:2234/devtools/page/chat');return page;},
+  };
+  const signal=new AbortController().signal;
+  const result=await openAccount({serialNumber:'98',apiBase:'http://127.0.0.1:50325'},browser,()=>{},signal);
+  assert.equal(result.port,'2234');
+  let count=0;
+  browser.readAdsPowerLoginState=async()=>{
+    count++;
+    const state=runInNewContext('('+inspectLoginPage+')(selectors,true,true)',{
+      selectors:LOGIN_SELECTORS,location:new URL('https://chatgpt.com/'+(count===3?'#pricing':'')),
+      document:{visibilityState:'hidden',readyState:'complete',querySelectorAll:()=>[]},
+    });
+    assert.equal(state.home,false);
+    return {...state,manualVerification:count===5,profile:{point:{priority:2}}};
+  };
+  assert.equal(await monitorAccount(page,{signal,browser,manual:true,report(){},pause:async()=>assert.ok(count<8)}),'');
+  assert.equal(count,8);
+  assert.deepEqual(commands,['Page.bringToFront','Emulation.setFocusEmulationEnabled']);
+});
