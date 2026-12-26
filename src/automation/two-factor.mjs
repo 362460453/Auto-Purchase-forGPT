@@ -24,6 +24,15 @@ export function inspectAuthenticator(action = 'state') {
   // 仅官方二次验证页可使用用户设置的现有密码；秘密和完整 URL 都不返回到普通状态。
   if (location.origin === 'https://auth.openai.com') {
     if (action === 'secret') return '';
+    // 身份复核有时先显示登录方式列表。只认邮箱按钮，不按顺序猜测第三方入口。
+    if (location.pathname === '/sso') {
+      const node = action === 'email-method' ? exact(document, 'Continue with email') : null;
+      const target = point(node);
+      const blocked = target && target.x >= 0 && target.x < innerWidth && target.y >= 0 && target.y < innerHeight
+        && !node.contains(document.elementFromPoint(target.x,target.y));
+      return {stage:'verification_required', emailChoice:true, point:blocked ? null : target,
+        viewport:{width:innerWidth,height:innerHeight}};
+    }
     const emailPage = location.pathname === '/email-verification';
     const passwordPage = location.pathname === '/log-in/password';
     if (!emailPage && !passwordPage) return { stage: 'unavailable' };
@@ -66,6 +75,22 @@ export function inspectAuthenticator(action = 'state') {
   // 未知开关状态不能当作关闭，否则可能误关账号原有的 2FA。
   const enabled = checked === 'true' ? true : checked === 'false' ? false
     : typeof toggle?.checked === 'boolean' ? toggle.checked : null;
+  // 新版安全页以状态文字代替开关。只检查验证器操作菜单所在行，不读取相邻验证方式的状态。
+  if (!dialog && !matchingSwitches.length && location.pathname === '/settings/security') {
+    const menus = controls(document, 'button[aria-label="Authenticator app actions"][aria-haspopup="menu"]');
+    if (menus.length === 1) {
+      let row = menus[0].parentElement;
+      for (let depth = 0; row && depth < 5; depth++, row = row.parentElement) {
+        if (controls(row, 'button').length !== 1) break;
+        const spans = controls(row, 'span').map(label);
+        if (!spans.includes('Authenticator app')) continue;
+        if (spans.includes('On') && !spans.includes('Off')) {
+          return action === 'secret' ? '' : {stage:'enabled', statusRow:true, point:null};
+        }
+        break;
+      }
+    }
+  }
   const inputs = dialog ? controls(dialog, 'input').filter(node => !node.readOnly && !node.disabled
     && (node.autocomplete === 'one-time-code' || node.inputMode === 'numeric' || node.maxLength === 6 || node.placeholder === '000000'
       || /^6-digit code$/i.test(normalize(node.getAttribute('aria-label') || [...(node.labels || [])].map(label).join(' '))))) : [];
@@ -115,6 +140,7 @@ export async function configureAuthenticator(driver, onProgress = () => {}, {ver
   let verificationSeen = false;
   let passwordAttempted = false;
   let emailAttempted = false;
+  let emailChoiceClicked = false;
   let verificationRequestedAt;
   const verificationStages = ['verification_required', 'password_required'];
   const codePage = value => value.stage === 'verify' || (value.stage === 'setup' && value.inlineSetup);
@@ -126,6 +152,17 @@ export async function configureAuthenticator(driver, onProgress = () => {}, {ver
       const value = await read();
       if (verificationStages.includes(value?.stage)) {
         verificationSeen = true;
+        if (value.emailChoice) {
+          // 选择页可能在点击后停留数秒，等真正的验证页出现再交还原流程。
+          if (!emailChoiceClicked) {
+            driver.onStep('双重验证：选择使用邮箱继续');
+            await click('email-method');
+            emailChoiceClicked = true;
+            driver.onStep('双重验证：等待邮箱验证页面');
+          }
+          await driver.sleep(250);
+          continue;
+        }
         if (value.stage === 'verification_required' && mailAccess && !emailAttempted) {
           // 邮箱优先且仅处理本次验证请求；标记在调用前，避免轮询或递归时重复读取/提交。
           emailAttempted = true;
@@ -169,6 +206,7 @@ export async function configureAuthenticator(driver, onProgress = () => {}, {ver
   const click = async (action) => {
     await wait(async () => {
       const before = await driver.read(action);
+      if (action === 'email-method' && !before.emailChoice && verificationStages.includes(before.stage)) return true;
       if (!before.point) return false;
       const { x, y } = before.point;
       if (x < 0 || y < 0 || x > before.viewport.width || y > before.viewport.height) {
@@ -183,6 +221,7 @@ export async function configureAuthenticator(driver, onProgress = () => {}, {ver
       if (action === 'toggle' || (action === 'continue' && after.stage === 'intro')) {
         verificationRequestedAt = driver.now();
       }
+      if (action === 'email-method') verificationRequestedAt = driver.now();
       await driver.click(after.point);
       return true;
     }, Boolean, '控件未出现或位置不稳定');
@@ -190,9 +229,6 @@ export async function configureAuthenticator(driver, onProgress = () => {}, {ver
   const step = (message) => { stage = message; driver.onStep(`2FA：${message}`); };
   try {
     let state = await wait(() => driver.read(), value => ['enabled', 'disabled', 'intro', 'setup'].includes(value.stage), '未找到 Authenticator app 开关');
-    if (state.stage === 'enabled') {
-      return { twoFactorKey: '', twoFactorStatus: 'already_enabled', twoFactorError: '账号已开启 2FA，无法读取原 Key；未重置' };
-    }
     if (state.stage === 'disabled') {
       step('打开 Authenticator app');
       await click('toggle');
@@ -205,6 +241,7 @@ export async function configureAuthenticator(driver, onProgress = () => {}, {ver
       state = await wait(() => driver.read(), value => ['intro', 'setup', 'enabled'].includes(value.stage), '邮箱验证后设置介绍未打开');
     }
     if (state.stage === 'enabled') {
+      if (state.statusRow) return {twoFactorKey:'',twoFactorStatus:'already_enabled',twoFactorError:''};
       return { twoFactorKey: '', twoFactorStatus: 'already_enabled', twoFactorError: '账号已开启 2FA，无法读取原 Key；未重置' };
     }
     if (state.stage === 'intro') {

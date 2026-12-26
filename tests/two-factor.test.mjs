@@ -357,3 +357,83 @@ test('mailAccess 优先于密码，邮箱通过后兼容两种设置界面；邮
     if(mode!=='failure')assert.equal(result.twoFactorKey,fixtureKey);
   }
 });
+
+test('官方验证方式页只定位唯一可点击的邮箱入口，忽略第三方和遮挡',()=>{
+  const fixture=domFixture({origin:'https://auth.openai.com'});
+  fixture.location.pathname='/sso';
+  const button=innerText=>({innerText,getAttribute:()=>null,contains:n=>n===email,
+    getBoundingClientRect:()=>({left:20,top:200,width:100,height:40})});
+  const email=button('Continue with email');
+  const list=['Google','Microsoft','Apple'].map(name=>button('Continue with '+name));
+  fixture.document.querySelectorAll=()=>list;
+  fixture.document.elementFromPoint=()=>email;
+  assert.equal(inspect('email-method',fixture).point,null);
+  list.push(email);
+  assert.equal(inspect('state',fixture).emailChoice,true);
+  assert.equal(inspect('email-method',fixture).point.y,220);
+  assert.equal(inspect('password-method',fixture).point,null);
+  list.push(button('Continue with email'));
+  assert.equal(inspect('email-method',fixture).point,null);
+  list.pop();
+  email.disabled=true;
+  assert.equal(inspect('email-method',fixture).point,null);
+  email.disabled=false;
+  fixture.document.elementFromPoint=()=>list[0];
+  assert.equal(inspect('email-method',fixture).point,null);
+});
+
+test('邮箱选择点击一次，慢跳转期间不重复点击，进入验证页后再交给原流程',async()=>{
+  const f=driverFixture({alreadyEnabled:true});
+  const {read}=f.driver;
+  let clickedAt,verified=false,clicks=0;
+  f.driver.read=async action=>{
+    if(verified)return read(action);
+    if(clickedAt && f.driver.now()-clickedAt>5000)return {stage:'verification_required'};
+    return {stage:'verification_required',emailChoice:true,viewport:{width:500,height:400},
+      point:action==='email-method'?{x:150,y:300}:null};
+  };
+  f.driver.click=async()=>{clicks++;clickedAt=f.driver.now();};
+  f.driver.verifyEmail=async requestedAt=>{
+    assert.equal(requestedAt,clickedAt);
+    assert.ok(f.driver.now()-clickedAt>5000);
+    verified=true;
+  };
+  const result=await configureAuthenticator(f.driver,f.onProgress,{mailAccess:'fixture'});
+  assert.equal(result.twoFactorStatus,'already_enabled');
+  assert.equal(clicks,1);
+});
+
+test('新版安全页只接受验证器同行的开启状态，不点击菜单，不把其他验证方式当作已开启',async()=>{
+  const dom=domFixture();
+  dom.location.pathname='/settings/security';
+  const item=innerText=>({innerText,getBoundingClientRect:()=>({width:80,height:18})});
+  const name=item('Authenticator app'),status=item('On'),menu=item('');
+  const row={querySelectorAll:selector=>selector==='button'?[menu]:[name,status]};
+  menu.parentElement=row;
+  dom.document.querySelectorAll=selector=>selector.includes('Authenticator app actions')?[menu]:[];
+  const state=inspect('state',dom);
+  assert.equal(state.stage,'enabled');
+  assert.equal(inspect('toggle',dom).point,null);
+  assert.equal(inspect('secret',dom),'');
+  const result=await configureAuthenticator({read:async()=>state,isActive:()=>true,click:assert.fail});
+  assert.equal(result.twoFactorStatus,'already_enabled');
+  assert.equal(result.twoFactorKey,'');
+  assert.equal(result.twoFactorError,'');
+  status.innerText='Off';
+  assert.equal(inspect('state',dom).stage,'unavailable');
+  name.innerText='Text message';
+  status.innerText='On';
+  assert.equal(inspect('state',dom).stage,'unavailable');
+});
+
+test('提交后返回新版已开启状态，确认成功并保留本次已取得的结果',async()=>{
+  const f=driverFixture();
+  const read=f.driver.read;
+  f.driver.read=async action=>{
+    const state=await read(action);
+    return state.stage==='enabled'?{stage:'enabled',statusRow:true,point:null}:state;
+  };
+  const result=await configureAuthenticator(f.driver,f.onProgress);
+  assert.equal(result.twoFactorStatus,'completed');
+  assert.equal(result.twoFactorKey,fixtureKey);
+});

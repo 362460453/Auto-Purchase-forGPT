@@ -88,19 +88,18 @@ test('账号窗口只接受本机接口与单个编号，拒绝诱导域名、�
   assert.equal(accountTarget([...targets,current]),current);
 });
 
-test('登录按钮稳定才点一次，验证提示、过期弹窗和导航重置连续成功计数',async()=>{
+test('登录按钮稳定才点一次，未见头像时保留验证和过期提示',async()=>{
   const history=[], clicks=[];
-  const steps=['not_signed_in','not_signed_in','not_signed_in','not_signed_in','check_verification','home','session_expired','home','navigation','home','home','home'];
+  const steps=['not_signed_in','not_signed_in','not_signed_in','not_signed_in','check_verification','session_expired','navigation'];
   const browser={
     async readAdsPowerLoginState(page,check) {
       assert.equal(check,true);
       const step = steps.shift();
       assert.ok(step);
-      if (step === 'home') return {origin:'https://chatgpt.com',path:'/',ready:true,home:true,profile:{point:{priority:2}}};
       if (step === 'navigation') throw new Error('Execution context was destroyed');
       throw Object.assign(new Error('ignored'),{code:step});
     },
-    async evaluate(){return {point:{x:steps.length===11?50:80,y:25}};},
+    async evaluate(_,expr){return expr.includes('function inspectEntry') ? {point:{x:steps.length===6?50:80,y:25}} : !steps.length;},
     async mouseClick(page,point){clicks.push(point);},
   };
   const outcome=await monitorAccount({}, {browser,signal:new AbortController().signal,report:(_,message)=>history.push(message),pause:async ms=>assert.equal(ms,1000)});
@@ -216,7 +215,7 @@ test('慢网络超过 30 秒后才显示按钮，每三秒检查并在坐标稳�
   assert.equal(clicks,1);
 });
 
-test('已有密码页只有在邮箱匹配时才能开始监测首页头像',async()=>{
+test('已有密码页只有在邮箱匹配时才能开始监测登录头像',async()=>{
   const check=passwordEmailMatches=>submitAccountEmail({}, {
     email:'one@example.invalid',signal:new AbortController().signal,report(){},
     browser:{async evaluate(){return {next:true,passwordReady:true,passwordEmailMatches};}},
@@ -388,22 +387,10 @@ test('从本行继续沿用并发数和原行顺序，跳过已完成行，执�
   assert.ok(buttons.slice(1).every(pair=>pair[1].disabled));
 });
 
-test('人工验证时不点登录，只有首页明确头像连续三次才通过',async()=>{
-  const home={origin:'https://chatgpt.com',path:'/',ready:true,home:true};
-  const avatar={...home,profile:{point:{priority:2}}};
-  const compact={...home,profile:{point:{priority:1}}};
-  const steps=['not_signed_in',home,avatar,avatar,{...home,profile:{point:{priority:0}}},
-    avatar,avatar,{...avatar,manualVerification:true},avatar,avatar,{...avatar,path:'/settings'},
-    compact,compact,compact];
-  const browser={async readAdsPowerLoginState(){
-    const step=steps.shift();
-    assert.ok(step);
-    if(typeof step==='string') throw Object.assign(Error(),{code:step});
-    return step;
-  }};
+test('人工验证后第一次出现头像就通过，不再读取其他状态或等待',async()=>{
+  const browser={async evaluate(){return true;}};
   assert.equal(await monitorAccount({}, {browser,signal:new AbortController().signal,manual:true,
-    report(){},pause:async ms=>assert.equal(ms,1000)}),'');
-  assert.equal(steps.length,0);
+    report:assert.fail,pause:assert.fail}),'');
 });
 
 test('人工验证后只关闭本行窗口并等到停用才完成，提前关窗和换端口均未通过',async t=>{
@@ -429,7 +416,16 @@ test('人工验证后只关闭本行窗口并等到停用才完成，提前关�
     const browser={runWithTaskBudget:fn=>fn(),
       getTargets:async()=>[{type:'page',id:'own',url:'https://chatgpt.com/',webSocketDebuggerUrl:'ws://127.0.0.1:1234/devtools/page/own'}],
       connectCdp:async()=>({command(){},close(){}}),
-      evaluate:async()=>mode==='success'?{home:true}:{passwordReady:true,passwordEmailMatches:true},
+      evaluate:async(_,expr)=>{
+        if (expr.includes('function inspectEmailStep')) {
+          if (mode!=='success') return {passwordReady:true,passwordEmailMatches:true};
+          reads++;
+          return {avatar:true};
+        }
+        if (mode==='early') throw Error('disconnected');
+        reads++;
+        return true;
+      },
       readAdsPowerLoginState:async()=>{
         if(mode==='early') throw Error('disconnected');
         reads++;
@@ -438,7 +434,7 @@ test('人工验证后只关闭本行窗口并等到停用才完成，提前关�
     await handleAccount({request:{headers:{'content-type':'application/json'}},response,browser,busyProfiles:new Set(),
       parseBody:async()=>({serialNumber:'99',email:'one@example.invalid'})});
     fetchMock.mock.restore();
-    assert.deepEqual(stops,mode==='success'?[4]:[]);
+    assert.deepEqual(stops,mode==='success'?[1]:[]);
     assert.equal(events.at(-1).status,mode==='success'?'completed':'failed');
     assert.ok(closed);
   }

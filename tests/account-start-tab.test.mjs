@@ -74,7 +74,6 @@ test('启动响应丢失时仅复查原编号，端口变化则不操作页面',
 
 test('账号仅在启动时激活已核对的登录标签，切走后仍能确认头像',async t=>{
   const {monitorAccount}=await import('../src/automation/account.mjs');
-  const {inspectLoginPage,LOGIN_SELECTORS}=await import('../src/automation/login-state.mjs');
   const {runInNewContext}=await import('node:vm');
   const commands=[];
   const page={command:async name=>commands.push(name),close(){}};
@@ -87,17 +86,15 @@ test('账号仅在启动时激活已核对的登录标签，切走后仍能确�
   const signal=new AbortController().signal;
   const result=await openAccount({serialNumber:'98',apiBase:'http://127.0.0.1:50325'},browser,()=>{},signal);
   assert.equal(result.port,'2234');
-  let count=0;
-  browser.readAdsPowerLoginState=async()=>{
-    count++;
-    const state=runInNewContext('('+inspectLoginPage+')(selectors,true,true)',{
-      selectors:LOGIN_SELECTORS,location:new URL('https://chatgpt.com/'+(count===3?'#pricing':'')),
-      document:{visibilityState:'hidden',readyState:'complete',querySelectorAll:()=>[]},
-    });
-    assert.equal(state.home,false);
-    return {...state,manualVerification:count===5,profile:{point:{priority:2}}};
-  };
-  assert.equal(await monitorAccount(page,{signal,browser,manual:true,report(){},pause:async()=>assert.ok(count<8)}),'');
-  assert.equal(count,8);
+  const node={getAttribute:key=>key==='data-testid'?'profile-button':null,
+    getBoundingClientRect:()=>({left:8,top:680,right:210,bottom:728,width:202,height:48}),contains:n=>n===node};
+  const urls=['https://example.invalid/c/x','https://chatgpt.com/c/example'];
+  browser.evaluate=async(_,expression)=>runInNewContext(expression,{
+    location:new URL(urls.shift()),innerWidth:1200,innerHeight:740,getComputedStyle:()=>({visibility:'visible'}),
+    document:{visibilityState:'hidden',querySelectorAll:()=>[node],elementFromPoint:()=>node},
+  });
+  browser.readAdsPowerLoginState=async()=>{assert.equal(urls.length,1);};
+  assert.equal(await monitorAccount(page,{signal,browser,manual:true,report(){},pause:async()=>assert.equal(urls.length,1)}),'');
+  assert.equal(urls.length,0);
   assert.deepEqual(commands,['Page.bringToFront','Emulation.setFocusEmulationEnabled']);
 });

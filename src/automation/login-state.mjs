@@ -140,9 +140,6 @@ export function inspectLoginPage(selectors, hasProfileMenu = false, checkOnly = 
     hasEmailInput,
     hasPasswordInput,
     upgradeEntry,
-    // 仅供账号任务只读监测，充值和续费仍按原有可见首页判断。
-    hiddenProfileHome: checkOnly && onChatGpt && location.pathname === '/' && !location.hash
-      && document.visibilityState === 'hidden' && hasProfileMenu,
     home: onChatGpt && location.pathname === '/'
       && (!checkOnly || (!location.hash && document.visibilityState === 'visible' && (profileMenu || upgradeEntry?.region === 'account-row')))
       && (profileMenu || (!loginButton && !signupButton && Boolean(upgradeEntry))),
