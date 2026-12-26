@@ -61,7 +61,6 @@ const OR_BILLING_ADDRESSES = Object.freeze([
   { street: '1970 Kub Coves', city: 'Brownsville', state: 'OR', zip: '97031' },
   { street: '363 Amely Falls', city: 'Burns', state: 'OR', zip: '97055' },
   { street: '925 Howard Street', city: 'Aurora', state: 'OR', zip: '97442' },
-  { street: '735 SW 9th Ave. #110', city: 'Portland', state: 'OR', zip: '97205' },
   { street: '614 SW 11th Ave', city: 'Portland', state: 'OR', zip: '97205' },
   { street: '1221 SW Yamhill St Ste 100', city: 'Portland', state: 'OR', zip: '97205' },
   { street: '7601 North Point Pkwy', city: 'Alpharetta', state: 'GA', zip: '30009' },
