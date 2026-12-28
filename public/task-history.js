@@ -48,6 +48,19 @@ function counts(batch) {
   return parts.join(' · ');
 }
 
+export function historyCard(batch) {
+  const link = element('a', '', 'history-card');
+  link.href = '/history.html?job=' + encodeURIComponent(batch.id);
+  link.target = '_blank';
+  link.rel = 'noopener';
+  const badge = element('span', batch.status, 'history-badge');
+  badge.dataset.status = batch.status;
+  const title = batch.rechargeType === 'bit' ? `比特浏览器 · ${batch.title}` : batch.rechargeType === 'morelogin' ? `MoreLogin · ${batch.title}` : batch.title;
+  link.append(element('strong', title), badge, element('span', counts(batch)),
+    element('small', time(batch.started) + ' · ' + batch.id.slice(0,8)));
+  return link;
+}
+
 let timer, version = 0;
 export function scheduleHistoryRefresh() {
   clearTimeout(timer);
@@ -55,8 +68,9 @@ export function scheduleHistoryRefresh() {
 }
 export async function loadRecentHistory() {
   const lists = [
-    {element:document.querySelector('#recent-jobs'),renewal:false},
-    {element:document.querySelector('#recent-renewals'),renewal:true},
+    {element:document.querySelector('#recent-jobs'),mode:'purchase'},
+    {element:document.querySelector('#recent-checks'),mode:'check'},
+    {element:document.querySelector('#recent-renewals'),mode:'renewal'},
   ].filter(list=>list.element);
   const current = ++version;
   try {
@@ -64,20 +78,8 @@ export async function loadRecentHistory() {
     if (!response.ok) throw Error();
     const batches = await response.json();
     if (version !== current) return;
-    const card = batch => {
-      const link = element('a', '', 'history-card');
-      link.href = '/history.html?job=' + encodeURIComponent(batch.id);
-      link.target = '_blank';
-      link.rel = 'noopener';
-      const badge = element('span', batch.status, 'history-badge');
-      badge.dataset.status = batch.status;
-      const title = batch.rechargeType === 'bit' ? `比特浏览器 · ${batch.title}` : batch.rechargeType === 'morelogin' ? `MoreLogin · ${batch.title}` : batch.title;
-      link.append(element('strong', title), badge, element('span', counts(batch)),
-        element('small', time(batch.started) + ' · ' + batch.id.slice(0,8)));
-      return link;
-    };
     for (const list of lists) {
-      const cards = batches.filter(batch=>(batch.taskMode==='renewal')===list.renewal).map(card);
+      const cards = batches.filter(batch=>(batch.title==='账号检查'?'check':batch.taskMode || 'purchase')===list.mode).slice(0,10).map(historyCard);
       list.element.replaceChildren(...cards);
       if (!cards.length) list.element.textContent = '暂无任务记录';
     }
@@ -157,7 +159,7 @@ async function exportHistory(batch, selected, profile, single) {
       },
     });
     const stamp = time(batch.started).replace(/[/:]/g,'-').replace(' ','_');
-    saveBlob(blob,(renewal?'续费':'充值')+'记录_'+stamp+'_'+batch.id.slice(0,8)+(single?'_第'+(index+1)+'行':'')+'.xlsx');
+    saveBlob(blob,(batch.title==='账号检查'?'账号检查':renewal?'续费':'充值')+'记录_'+stamp+'_'+batch.id.slice(0,8)+(single?'_第'+(index+1)+'行':'')+'.xlsx');
     status.textContent = '已导出 '+states.length+' 条记录、'+imageCount+' 张截图'
       + (missingImages.length ? '，第 '+missingImages.map(n=>states[n-1].index+1).join('、')+' 行图片不可用' : '');
   } catch (error) {

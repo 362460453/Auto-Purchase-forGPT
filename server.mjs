@@ -246,6 +246,12 @@ async function handleRequest(request, response) {
     }
     return;
   }
+  if (request.method === 'GET' && request.url.startsWith('/api/history-search?')) {
+    response.setHeader('Cache-Control','no-store');
+    const result = history.search(jobs,new URLSearchParams(request.url.slice('/api/history-search?'.length)));
+    send(response,result ? 200 : 400,result || {error:'任务类型或时间范围无效'});
+    return;
+  }
   const historyPath = /^\/api\/history(?:\/([a-zA-Z0-9-]+))?$/.exec(request.url);
   if (request.method === 'GET' && historyPath) {
     response.setHeader('Cache-Control', 'no-store');
@@ -365,6 +371,8 @@ async function handleRequest(request, response) {
       if (new Set(serials).size !== serials.length) throw new Error('同一批次不能重复使用同一个 Profile');
       // 同一个浏览器窗口同一时间只允许一个批次使用。
       const busyKeys = serials.map(serial => `${rechargeType}:${serial}`);
+      // 独立账号检查不接收充值页的停止排队指令。
+      if (!purchase && !additional && input.additionalOptions.includes('accountCheck')) browserEvent.taskMode = 'accountCheck';
       const batch = beginJob(busyKeys,browserEvent,request,taskRows,additional ? [input.option] : input.additionalOptions);
       const {jobId,resultToken} = batch;
       const common = {...batch, rechargeType, apiBase, apiKey,
@@ -406,7 +414,7 @@ async function handleRequest(request, response) {
     // 只停止领取排队任务，已经在跑的条目继续跑完，不强制关闭其他并发 Profile。
     let stopped = 0;
     for (const job of jobs.values()) {
-      if (!job.stopped && job.taskMode !== 'renewal') {
+      if (!job.stopped && !job.taskMode) {
         job.stopped = true;
         stopped += 1;
       }
@@ -415,13 +423,14 @@ async function handleRequest(request, response) {
     send(response, 202, {stopped});
     return;
   }
-  const stopRenewal = /^\/api\/renewals\/([a-zA-Z0-9-]+)\/stop$/.exec(request.url);
-  if (request.method === 'POST' && stopRenewal) {
-    const jobId = stopRenewal[1];
+  const stopBatch = /^\/api\/(renewals|account-checks)\/([a-zA-Z0-9-]+)\/stop$/.exec(request.url);
+  if (request.method === 'POST' && stopBatch) {
+    const [,kind,jobId] = stopBatch;
+    const mode = kind === 'renewals' ? 'renewal' : 'accountCheck';
     const job = jobs.get(jobId);
     const token = String(request.headers.authorization||'').replace(/^Bearer /,'');
-    if (job?.taskMode !== 'renewal' || !privateResults.read(jobId,token)) {
-      send(response,404,{error:'找不到正在执行的续费任务'});
+    if (job?.taskMode !== mode || !privateResults.read(jobId,token)) {
+      send(response,404,{error:mode === 'renewal' ? '找不到正在执行的续费任务' : '找不到正在执行的账号检查'});
       return;
     }
     job.stopped=true;

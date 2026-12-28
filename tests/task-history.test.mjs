@@ -109,3 +109,26 @@ test('浏览器重开后使用一致的凭据，存储被禁用时先阻止启�
   assert.match(a['X-History-Key'],/^[a-f0-9]{64}$/);
   assert.equal(a['X-History-Key'],b['X-History-Key']);
 });
+
+test('三类常用历史合计 100 批，超限历史可按时间和类型分页查询、打开详情',()=>{
+  const start = Date.parse('2026-12-01T00:00:00Z');
+  const events = Array.from({length:110},(_,i)=>({
+    jobId:'batch-'+i,type:'job_started',timestamp:new Date(start+i*60000).toISOString(),
+    historyTitle:i===1?'账号检查':i===2?'续费任务':'充值',...(i===2?{taskMode:'renewal'}:{}),
+  }));
+  const history = createTaskHistory(events), active = new Set();
+  const common = history.list(active);
+  assert.equal(common.length,100);
+  assert.equal(common.at(-1).id,'batch-10');
+  const search = query=>history.search(active,new URLSearchParams(query));
+  assert.equal(search('mode=purchase').total,108);
+  assert.equal(search('mode=purchase&offset=100').items.at(-1).id,'batch-0');
+  assert.equal(search('mode=check').items[0].id,'batch-1');
+  assert.equal(search('mode=renewal').items[0].id,'batch-2');
+  assert.equal(search('mode=check&from='+(start+60001)).total,0);
+  assert.equal(search('mode=purchase&to='+(start+59999)).total,1);
+  assert.equal(search('mode=purchase&from=3&to=2'),null);
+  assert.equal(search('mode=check&from=invalid'),null);
+  assert.equal(search('mode=no'),null);
+  assert.equal(history.get('batch-0',active).id,'batch-0');
+});

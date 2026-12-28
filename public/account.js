@@ -1,3 +1,4 @@
+import {historyHeaders,rememberHistoryRows,loadRecentHistory} from './task-history.js';
 import {parseCsv} from './csv.js';
 import { BROWSER_SERIAL_COLUMN, browserConnection, browserSupportsAllPages, selectedBrowser, setBrowserSelectionBusy } from './browser-selection.js';
 import './vendor/exceljs-4.4.0.min.js';
@@ -45,13 +46,27 @@ export async function readAccountFile(file, ExcelJS = globalThis.ExcelJS, type =
     if (!records.length) continue;
     const [header,...data] = records;
     const rawNames = header.values.map(value=>value.toLowerCase());
+    if (type === 'bit') {
+      const ids = rawNames.map((name,i)=>['bitbrowserid','id',columns[0],'浏览器序号'].includes(name)?i:-1).filter(i=>i>=0);
+      const mail = rawNames.findIndex(name=>['邮箱','email'].includes(name));
+      if (ids.length > 1 || (ids.length === 0 && mail < 0)) throw Error('请核对比特窗口 ID 或邮箱列');
+      for (const {values,number} of data) {
+        const serial = values[ids[0]] || '', email = values[mail] || '';
+        const key = serial || email.toLowerCase();
+        if (!key || (serial && !/^[a-zA-Z0-9_-]+$/.test(serial)) || serials.has(key)) throw Error(`${label}第 ${number} 行的窗口标识无效或重复`);
+        if (accounts.length === 100) throw Error('一次最多导入 100 个窗口');
+        serials.add(key);
+        accounts.push({serial,email,lookupOnStart:!email});
+      }
+      continue;
+    }
     const legacy = rawNames.includes('adsid');
     if (type === 'morelogin' && legacy) {
       throw new Error('MoreLogin 请使用浏览器序号列，避免误用 AdsPower 编号');
     }
     const serialAlias = type === 'morelogin' ? 'moreloginserialnumber' : 'adsid';
     const names = rawNames.map(name=>{
-      if (name === serialAlias || name === '浏览器序号') return columns[0];
+      if (name === serialAlias || (type==='ads' && name==='adspowerserialnumber') || name === '浏览器序号') return columns[0];
       return name === '邮箱' ? 'email' : name;
     });
     if (columns.slice(0,2).some(name=>names.filter(value=>value===name).length!==1) ||
@@ -110,25 +125,35 @@ export async function runAccountQueue(pending,concurrency,{apiBase,apiKey,rechar
 
 function setupAccounts() {
   const get = id=>document.getElementById('account-' + id);
-  const labels = {pending:'待执行',opening:'打开中',waiting:'等待确认',verifying:'等待人工验证',closing:'正在关闭',manual:'等待手动关闭',failed:'未通过',
+  const checking = ()=>get('mode').value === 'check';
+  const supported = ()=>browserSupportsAllPages() || (checking() && selectedBrowser()==='bit');
+  const sourceNote = get('source-note').textContent;
+  const loginHint = get('hint').textContent;
+  let checkBatch;
+  const labels = {running:'检查中',queued:'排队中',pending:'待执行',opening:'打开中',waiting:'等待确认',verifying:'等待人工验证',closing:'正在关闭',manual:'等待手动关闭',failed:'未通过',
     completed:'已完成',stopped:'已停止',unavailable:'无法执行'};
   const isComplete = row=>row.status === 'completed';
-  const canRun = row=>browserSupportsAllPages() && fileBrowser === selectedBrowser() && Boolean(row.email || row.lookupOnStart) && ['pending','failed','stopped'].includes(row.status);
+  const canRun = row=>supported() && fileBrowser === selectedBrowser() && Boolean(row.email || row.lookupOnStart) && (checking() ? row.status !== 'unavailable' : ['pending','failed','stopped'].includes(row.status));
   let rows = [], controller, importing = false, lookupTimer, lookup, fileBrowser = selectedBrowser();
   function refresh() {
     const done = rows.filter(isComplete).length;
     get('summary').textContent = '已完成 ' + done + ' / ' + rows.length;
     const busy = importing || Boolean(controller) || Boolean(lookup);
     setBrowserSelectionBusy('account',busy);
-    get('file').disabled = busy || !browserSupportsAllPages();
-    get('ids').disabled = importing || Boolean(controller) || !browserSupportsAllPages();
+    get('file').disabled = busy || !supported();
+    get('ids').disabled = importing || Boolean(controller) || !supported();
     get('concurrency').disabled = busy;
     const lastRunnable = rows.findLastIndex(canRun);
     rows.forEach((row,index)=>{
       row.button.disabled = busy || !canRun(row);
       row.continueButton.disabled = busy || index > lastRunnable;
     });
-    get('stop').disabled = !controller;
+    get('mode').disabled = busy || selectedBrowser()==='bit';
+    get('source-note').textContent = checking() ? '支持导入账号文件或逐行粘贴浏览器序号。检查只使用当前窗口的登录状态。' : sourceNote;
+    get('hint').textContent = checking() ? '只检查首页登录状态，未登录或会话失效会标记为未通过。检查结束后自动关闭窗口。' : loginHint;
+    get('run').textContent = checking() ? '开始账号检查' : '执行';
+    get('stop').textContent = checking() ? '停止排队' : '停止等待';
+    get('stop').disabled = checking() ? !checkBatch || checkBatch.stopped : !controller;
     get('run').disabled = busy || lastRunnable < 0;
   }
   function showError(message) {
@@ -142,9 +167,9 @@ function setupAccounts() {
     rows = accounts.map(({serial,email,hasPassword,hasTwoFactor,hasQuickCode,lookupError,lookupOnStart},index)=>{
       const tr = body.insertRow();
       tr.insertCell().textContent = index+1;
-      tr.insertCell().textContent = serial;
+      tr.insertCell().textContent = serial || '按邮箱匹配';
       const emailCell = tr.insertCell();
-      emailCell.textContent = email || (lookupOnStart ? '启动时读取' : '—');
+      emailCell.textContent = email || (lookupOnStart && fileBrowser==='morelogin' ? '启动时读取' : '—');
       if (email) emailCell.title = email;
       for (const provided of [hasPassword,hasTwoFactor,hasQuickCode]) {
         tr.insertCell().textContent = provided === undefined ? '—' : provided ? '已填写' : '未填写';
@@ -158,16 +183,23 @@ function setupAccounts() {
       continueButton.type = 'button';
       continueButton.className = 'row-continue';
       continueButton.textContent = '从本行继续';
-      continueButton.title = '按当前并发数从本行向下执行，跳过已完成和无法执行的行';
       const actions = tr.insertCell();
       actions.className = 'row-actions';
       actions.append(button,continueButton);
-      const row = {serial,email,lookupOnStart,button,continueButton,update(status,message) {
+      // 两种操作共享名单，各自保存结果，登录完成的行仍然可以检查。
+      const results = {};
+      const row = {index,serial,email,lookupOnStart,button,continueButton,display() {
+        const {status,message} = results[checking()] || (lookupError ? {status:'unavailable',message:lookupError} : {status:'pending',message:'—'});
         row.status = state.dataset.status = status;
         state.textContent = labels[status];
         detail.textContent = message;
+        continueButton.title = checking() ? '从本行向下检查所有可用账号' : '从本行向下执行，跳过已完成和无法执行的行';
+        button.textContent = checking() ? '单行检查' : '单行执行';
+      },update(status,message) {
+        results[checking()] = {status,message};
+        row.display();
       }};
-      row.update(lookupError ? 'unavailable' : 'pending',lookupError || '—');
+      row.display();
       button.onclick = ()=>run([row]);
       continueButton.onclick = ()=>runFrom(index);
       return row;
@@ -176,18 +208,59 @@ function setupAccounts() {
   function readSettings() {
     return JSON.parse(localStorage.getItem('gpt-upgrade-settings') || '{}');
   }
+  async function runChecks(queue,concurrency,settings) {
+    const submitted = queue.map(({index,serial,email})=>({__uiIndex:index,browserSerialNumber:serial,email}));
+    const response = await fetch('/api/jobs',{method:'POST',headers:await historyHeaders(),redirect:'error',
+      body:JSON.stringify({rows:submitted,concurrency,rechargeType:fileBrowser,...browserConnection(fileBrowser,settings),
+        purchase:false,additionalOptions:['accountCheck']})});
+    const result = await response.json();
+    if (!response.ok) throw Error(result.error || '账号检查启动失败');
+    checkBatch = result;
+    rememberHistoryRows(result.jobId,submitted);
+    const pending = new Map(queue.map(row=>[row.index,row]));
+    const statuses = {'已完成':'completed','失败':'failed','已取消':'stopped','执行中':'running','排队中':'queued'};
+    for (const row of queue) row.update('queued','等待检查');
+    refresh();
+    // 读取原批次快照，避免快速结束的行在启动请求返回前已发完事件。
+    try {
+      while (true) {
+        const snapshot = await fetch('/api/history/'+result.jobId,{cache:'no-store'});
+        if (!snapshot.ok) throw Error();
+        const batch = await snapshot.json();
+        for (const item of batch.rows) {
+          const row = pending.get(item.index);
+          if (!row) continue;
+          row.update(statuses[item.status] || 'failed',item.detail || item.status);
+          if (item.finished) pending.delete(item.index);
+        }
+        refresh();
+        if (batch.status !== '执行中') break;
+        await new Promise(resolve=>setTimeout(resolve,1000));
+      }
+    } catch { throw Error('检查进度读取中断，请在最近账号检查中核对结果'); }
+    finally {
+      for (const row of pending.values()) row.update('failed','结果未确认，请查看检查记录');
+    }
+  }
   async function run(queue, concurrency=1) {
-    if (controller || importing || lookup || !browserSupportsAllPages() || fileBrowser !== selectedBrowser()) return;
+    if (controller || importing || lookup || !supported() || fileBrowser !== selectedBrowser()) return;
     let settings;
     try { settings = readSettings(); }
     catch { showError('无法读取指纹浏览器设置，请重新保存设置'); return; }
     get('error').hidden = true;
     // 领取任务前固定每行的编号、邮箱和状态回调，完成顺序不会改变原行的绑定。
-    const pending = queue.filter(canRun).map(({serial,email,update})=>({serial,email,update}));
+    const pending = queue.filter(canRun);
+    if (!pending.length) return;
     controller = new AbortController();
     const {signal} = controller;
     refresh();
     try {
+      if (checking()) {
+        try { await runChecks(pending,concurrency,settings); }
+        catch (error) { showError(error.message); }
+        finally { checkBatch = null; }
+        return;
+      }
       const error = await runAccountQueue(pending,concurrency,{
         ...browserConnection(fileBrowser,settings),
         rechargeType:fileBrowser,
@@ -199,7 +272,7 @@ function setupAccounts() {
   }
   get('file').onchange = async event=>{
     const file = event.target.files[0];
-    if (!file || !browserSupportsAllPages()) return;
+    if (!file || !supported()) return;
     event.target.value = '';
     get('error').hidden = true;
     importing = true;
@@ -227,8 +300,14 @@ function setupAccounts() {
       try { serials = parseAccountIds(value); }
       catch (error) { showError(error.message); }
     }
-    if (!serials || !browserSupportsAllPages()) { refresh(); return; }
+    if (!serials || !supported()) { refresh(); return; }
     fileBrowser=selectedBrowser();
+    if (fileBrowser === 'bit') {
+      load(serials.map(serial=>({serial,lookupOnStart:true})));
+      get('filename').textContent = `已准备 ${serials.length} 个比特浏览器序号`;
+      refresh();
+      return;
+    }
     if (fileBrowser === 'morelogin') {
       load(serials.map(serial=>({serial,lookupOnStart:true})));
       get('filename').textContent = `已准备 ${serials.length} 个 MoreLogin 序号，启动时读取绑定的邮箱`;
@@ -274,13 +353,34 @@ function setupAccounts() {
     return run(rows.slice(index),concurrency);
   }
   get('run').onclick = ()=>runFrom(0);
-  get('stop').onclick = ()=>controller?.abort();
+  get('refresh').onclick = loadRecentHistory;
+  get('mode').onchange = ()=>{
+    get('error').hidden = true;
+    rows.forEach(row=>row.display());
+    refresh();
+  };
+  get('stop').onclick = async ()=>{
+    if (!checking()) return controller?.abort();
+    const batch = checkBatch;
+    if (!batch || batch.stopped) return;
+    batch.stopped = true;
+    refresh();
+    try {
+      const response = await fetch('/api/account-checks/'+batch.jobId+'/stop',{method:'POST',headers:{Authorization:'Bearer '+batch.resultToken}});
+      if (!response.ok) throw Error();
+    } catch {
+      if (checkBatch === batch) { batch.stopped=false; showError('停止检查排队失败'); refresh(); }
+    }
+  };
   document.querySelector?.('#recharge-type')?.addEventListener('change',()=>{
-    if (!browserSupportsAllPages()) get('filename').textContent='账号页请选择 AdsPower 或 MoreLogin';
+    if (selectedBrowser()==='bit') { get('mode').value='check'; rows.forEach(row=>row.display()); }
+    if (!supported()) get('filename').textContent='账号页请选择 AdsPower 或 MoreLogin';
     else if (rows.length && fileBrowser !== selectedBrowser()) get('filename').textContent='浏览器已切换，请重新粘贴序号或导入文件';
     else if (!rows.length) get('filename').textContent='尚未选择文件';
     refresh();
   });
+  if (selectedBrowser()==='bit') get('mode').value='check';
+  refresh();
 }
 
 if (typeof document !== 'undefined') setupAccounts();

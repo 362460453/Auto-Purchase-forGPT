@@ -96,7 +96,7 @@ export function createTaskHistory(events = []) {
   function startedBetween(from, to) {
     const ids = new Set();
     let rows = 0, last = to;
-    // 用完整历史索引，不能套用最近任务列表的 1000 批展示上限。
+    // 用完整历史索引，不受常用历史数量限制。
     for (const batch of batches.values()) {
       const started = Date.parse(batch.started);
       if (!(started >= from && started <= to)) continue;
@@ -106,8 +106,22 @@ export function createTaskHistory(events = []) {
     }
     return {from,to,ids,rows,last};
   }
-  return {capture, startedBetween,
-    list:active => [...batches.values()].sort((a,b) => b.started.localeCompare(a.started)).slice(0,1000)
+  // 常用历史按开始时间取三类合计最近 100 批。原索引和归档保留，历史查询不受此上限影响。
+  const ordered = () => [...batches.values()].sort((a,b)=>b.started.localeCompare(a.started) || b.id.localeCompare(a.id));
+  function search(active, params) {
+    const mode = params.get('mode');
+    const number = (key,fallback) => !params.has(key) ? fallback : /^\d{1,15}$/.test(params.get(key)) ? Number(params.get(key)) : NaN;
+    const from = number('from',0), to = number('to',Number.MAX_SAFE_INTEGER), offset = number('offset',0);
+    if (!['purchase','renewal','check'].includes(mode) || !(from<=to) || !Number.isSafeInteger(offset)) return null;
+    const matches = ordered().filter(batch=>{
+      const kind = batch.title==='账号检查' ? 'check' : batch.taskMode || 'purchase';
+      const time = Date.parse(batch.started);
+      return kind===mode && time>=from && time<=to;
+    });
+    return {total:matches.length,items:matches.slice(offset,offset+100).map(batch=>describe(batch,active.has(batch.id),false))};
+  }
+  return {capture, startedBetween, search,
+    list:active => ordered().slice(0,100)
       .map(batch => describe(batch, active.has(batch.id), false)),
     get:(id,active) => batches.has(id) ? describe(batches.get(id), active.has(id), true) : null};
 }

@@ -78,7 +78,7 @@ test('时间筛选按批次开始时间，包含首尾分钟和跨天后续，�
 test('按时间筛选覆盖全部历史，缺失、倒置、重复和无效时间参数不会退回全量导出',()=>{
   const events=Array.from({length:1005},(_,i)=>({jobId:randomUUID(),type:'job_started',timestamp:new Date(1700000000000+i).toISOString()}));
   const history=createTaskHistory(events);
-  assert.equal(history.list(new Set()).length,1000);
+  assert.equal(history.list(new Set()).length,100);
   assert.equal(history.startedBetween(1700000000000,1700000001004).ids.size,1005);
   for(const query of [undefined,'','from=123','from=1&to=','from=3&to=2','from=-1&to=123','from=0&to=2&to=3','from=abc&to=1','from=1&to=999999999999999']) {
     assert.equal(parseDiagnosticRange(query),null);
