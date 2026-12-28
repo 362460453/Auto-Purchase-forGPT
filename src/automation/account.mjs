@@ -132,7 +132,7 @@ export function inspectEntry(leftOnly = false) {
 }
 
 // 读取官网登录控件，返回识别结果和坐标，避免把页面中的邮箱或验证数据带出。
-export function inspectEmailStep(expected) {
+export function inspectEmailStep(expected, expectedPassword = '') {
   const home = location.origin === 'https://chatgpt.com' && location.pathname === '/' && !location.hash;
   const login = location.origin === 'https://chatgpt.com' && location.pathname === '/auth/login'
     || location.origin === 'https://auth.openai.com' && /^\/(?:log-in|login)\/?$/.test(location.pathname);
@@ -151,10 +151,25 @@ export function inspectEmailStep(expected) {
   };
   const expectedEmail = expected.toLowerCase();
   const hasVisibleEmail = ()=> (document.body?.innerText || '').toLowerCase().split(/\s+/).includes(expectedEmail);
-  if (auth && shown(document,'input[type="password"]').length) {
+  const passwords = shown(document,'input[type="password"]');
+  if (auth && passwords.length) {
     const passwordEmailMatches = hasVisibleEmail() || shown(document,'input[type="email"],input[autocomplete="username"]')
       .some(field=>field.value?.trim().toLowerCase() === expectedEmail);
-    return {next:true,passwordReady:true,passwordEmailMatches};
+    const field = passwords.length === 1 ? passwords[0] : null;
+    const form = field?.closest('form');
+    const buttons = shown(form || document,'button,[role="button"]').filter(button=>
+      /^(continue|next|继续|下一步)$/i.test((button.innerText || '').trim()));
+    return {
+      next:true,
+      passwordReady:true,
+      passwordEmailMatches,
+      passwordField: field && !field.readOnly ? point(field) : null,
+      passwordSubmit: buttons.length === 1 ? point(buttons[0]) : null,
+      passwordEmpty: !field || !String(field.value || ''),
+      passwordFocused: Boolean(field && document.activeElement === field),
+      passwordMatched: Boolean(expectedPassword && field && field.value === expectedPassword),
+      passwordInvalid: field?.getAttribute('aria-invalid') === 'true',
+    };
   }
   const headings = shown(document,'h1,h2,[role="heading"]');
   if (auth && headings.some(node=>/^(check your inbox|请查收邮件|查看收件箱)$/i.test(node.innerText.trim()))) {
@@ -209,25 +224,89 @@ async function waitForPasswordEntry(page,{readForm,signal,report,browser,pause})
   }
 }
 
+async function fillConfiguredPassword(page,{verificationPassword,signal,report,browser,pause,readForm}) {
+  // 只提交一次设置中的密码；不把密码写入步骤文案或失败原因。
+  let previous, typed = false, submitted = false;
+  for (;;) {
+    signal.throwIfAborted();
+    const state = await readForm();
+    signal.throwIfAborted();
+    if (state.avatar || state.verification) return '';
+    if (!state.passwordReady) return '';
+    if (typed && state.passwordInvalid) return '密码验证被拒绝，请检查设置中的身份验证密码';
+    if (!state.passwordField) {
+      report('waiting','等待密码输入框');
+      await pause(1000,undefined,{signal});
+      continue;
+    }
+    if (!typed) {
+      if (samePoint(previous?.passwordField,state.passwordField)) {
+        await browser.mouseClick(page,state.passwordField);
+        const focused = await readForm();
+        if (!focused.passwordFocused || !samePoint(state.passwordField,focused.passwordField)) {
+          return '密码输入框已变化，请重新核对';
+        }
+        if (!focused.passwordEmpty) await browser.clearFocusedField(page, Math.max(8, verificationPassword.length));
+        await browser.typeWithKeyboard(page, verificationPassword, {intervalMilliseconds:100});
+        await browser.dispatchKey(page,'Tab','Tab',9);
+        typed = true;
+        previous = undefined;
+        report('waiting','已输入设置中的身份验证密码');
+        continue;
+      }
+      previous = state;
+    } else if (!submitted) {
+      const confirmed = await readForm();
+      if (!confirmed.passwordMatched) return '密码输入未被页面接受';
+      if (!confirmed.passwordSubmit) {
+        report('waiting','等待密码页下一步按钮');
+        await pause(1000,undefined,{signal});
+        continue;
+      }
+      if (samePoint(previous?.passwordSubmit,confirmed.passwordSubmit)) {
+        await browser.mouseClick(page,confirmed.passwordSubmit);
+        submitted = true;
+        report('waiting','已点击下一步，等待登录结果');
+        return '';
+      }
+      previous = confirmed;
+    } else return '';
+    await pause(1000,undefined,{signal});
+  }
+}
+
+async function continueAfterPassword(page, options) {
+  if (!options.verificationPassword) return '';
+  return fillConfiguredPassword(page, options);
+}
+
 // 账号任务只认当前官网标签的个人菜单或折叠头像，普通套餐文字和升级按钮不算。
 const avatarExpression = `location.origin === 'https://chatgpt.com' && (${inspectProfileMenu.toString()})().point?.priority > 0`;
 
-export async function submitAccountEmail(page, {email,signal,report,browser,pause=wait,onAvatar=()=>{}}) {
+export async function submitAccountEmail(page, {email,verificationPassword='',signal,report,browser,pause=wait,onAvatar=()=>{}}) {
   const read = expression=>browser.evaluate(page,expression).catch(error=>{
     if (navigationInterrupted(error)) return {};
     throw error;
   });
   const readForm = async()=>{
-    const state = await read(`${avatarExpression} ? {avatar:true} : (${inspectEmailStep.toString()})(${JSON.stringify(email)})`);
+    const state = await read(`${avatarExpression} ? {avatar:true} : (${inspectEmailStep.toString()})(${JSON.stringify(email)}, ${JSON.stringify(verificationPassword || '')})`);
     if (state.avatar) onAvatar();
     return state;
   };
-  const awaitPassword = ()=>waitForPasswordEntry(page,{readForm,signal,report,browser,pause});
+  const passwordOptions = {verificationPassword,signal,report,browser,pause,readForm};
+  const awaitPassword = async()=>{
+    const reason = await waitForPasswordEntry(page,{readForm,signal,report,browser,pause});
+    if (reason) return reason;
+    return continueAfterPassword(page, passwordOptions);
+  };
   let entryClicked = false, previous, typed = false, repaired = false;
   for (;;) {
     signal.throwIfAborted();
     const state = await readForm();
-    if (state.passwordReady) return state.passwordEmailMatches ? '' : '无法确认密码页的邮箱与当前行一致，请核对窗口';
+    if (state.passwordReady) {
+      if (!state.passwordEmailMatches) return '无法确认密码页的邮箱与当前行一致，请核对窗口';
+      return continueAfterPassword(page, passwordOptions);
+    }
     if (state.avatar || state.verification) return '';
     if (state.inbox) return awaitPassword();
     if (state.next) return '窗口已在邮箱提交后的页面，请核对当前进度';
@@ -397,8 +476,12 @@ export async function openAccount(config, browser, report, signal, onWindow = ()
     failure = '登录页连接已断开，请重新打开核对';
     let avatarConfirmed = false;
     if (config.email) {
-      const reason = await submitAccountEmail(page,{email:config.email,signal,report,browser,
-        onAvatar:()=>{avatarConfirmed=true;}});
+      const reason = await submitAccountEmail(page,{
+        email:config.email,
+        verificationPassword:config.verificationPassword || '',
+        signal,report,browser,
+        onAvatar:()=>{avatarConfirmed=true;},
+      });
       if (reason) return reason;
     }
     signal.throwIfAborted();
@@ -477,6 +560,12 @@ export async function handleAccount({request,response,parseBody,send,busyProfile
     concurrency = batch ? input.concurrency : 1;
     if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 10)
       return send(response,400,{error:'并发数请输入 1 到 10 之间的整数'});
+    if (input.verificationPassword !== undefined
+        && (typeof input.verificationPassword !== 'string' || input.verificationPassword.length > 1024)) {
+      return send(response,400,{error:'身份验证密码无效'});
+    }
+    // 仅本批内存使用，不写入日志；留空则密码页仍转人工。
+    const verificationPassword = typeof input.verificationPassword === 'string' ? input.verificationPassword : '';
     if (batch) {
       if (!Array.isArray(input.rows) || !input.rows.length || input.rows.length > 100)
         return send(response,400,{error:'账号任务需包含 1 到 100 行'});
@@ -485,9 +574,9 @@ export async function handleAccount({request,response,parseBody,send,busyProfile
         const moreLogin = connection.rechargeType === 'morelogin';
         if (!(moreLogin ? validMoreLoginSerial : validSerial)(serialNumber)
           || !(moreLogin && email === undefined) && !validEmail(email)) throw new Error();
-        return {serialNumber,email,...connection};
+        return {serialNumber,email,verificationPassword,...connection};
       });
-    } else configs = [accountConfig(input)]; // 兼容未刷新页面的单行请求。
+    } else configs = [{...accountConfig(input),verificationPassword}]; // 兼容未刷新页面的单行请求。
   } catch { return send(response,400,{error:'请检查编号、邮箱和本机接口地址'}); }
 
   const keys = configs.map(config=>(config.rechargeType || 'ads') + ':' + config.serialNumber);

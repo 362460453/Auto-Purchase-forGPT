@@ -168,7 +168,7 @@ test('邮箱匹配才提交，每三秒检查跳转，密码选项出现后只�
       }
       if (phase === 'home' || phase === 'transition') return {};
       if (phase === 'inbox') return {next:true,inbox:true,passwordChoice};
-      if (phase === 'password') return {next:true,passwordReady:true};
+      if (phase === 'password') return {next:true,passwordReady:true,passwordEmailMatches:true};
       return {field,submit,focused,empty:!value,matched:value===email,missingDot:value==='one@exampleinvalid'};
     },
     async mouseClick(_,point) {
@@ -204,7 +204,7 @@ test('慢网络超过 30 秒后才显示按钮，每三秒检查并在坐标稳�
     email:'one@example.invalid',signal:new AbortController().signal,report(){},
     browser:{
       async evaluate(){
-        if (elapsed>=51000) return {passwordReady:true};
+        if (elapsed>=51000) return {passwordReady:true,passwordEmailMatches:true};
         return {next:true,inbox:true,passwordChoice:elapsed>=45000?{x:10,y:20}:null};
       },
       async mouseClick(){assert.equal(elapsed,48000);clicks++;},
@@ -222,6 +222,46 @@ test('已有密码页只有在邮箱匹配时才能开始监测登录头像',asy
   });
   assert.equal(await check(true),'');
   assert.match(await check(false),/无法确认密码页的邮箱/);
+});
+
+test('账号密码页有设置密码时自动输入并点下一步，不把密码写入步骤文案',async()=>{
+  const field={x:400,y:500}, submit={x:400,y:560};
+  const password='fixture-password';
+  const actions=[], messages=[];
+  let value='', focused=false, clickedSubmit=false;
+  assert.equal(await submitAccountEmail({}, {
+    email:'one@example.invalid',verificationPassword:password,
+    signal:new AbortController().signal,
+    report:(_,message)=>messages.push(message),
+    browser:{
+      async evaluate(){
+        if (clickedSubmit) return {avatar:true};
+        return {
+          next:true,passwordReady:true,passwordEmailMatches:true,
+          passwordField:field,passwordSubmit:submit,passwordEmpty:!value,
+          passwordFocused:focused,passwordMatched:value===password,passwordInvalid:false,
+        };
+      },
+      async mouseClick(_,point){
+        actions.push(point===field?'field':'submit');
+        if (point===field) focused=true;
+        if (point===submit) clickedSubmit=true;
+      },
+      async clearFocusedField(){assert.fail('空密码框不应先清空');},
+      async typeWithKeyboard(_,typed){
+        assert.equal(focused,true);
+        assert.equal(typed,password);
+        value=typed;
+        actions.push('type');
+      },
+      async dispatchKey(_,key){assert.equal(key,'Tab'); focused=false;},
+    },
+    pause:async()=>{},
+  }),'');
+  assert.deepEqual(actions,['field','type','submit']);
+  assert.ok(messages.some(message=>/身份验证密码/.test(message)));
+  assert.ok(messages.some(message=>/下一步/.test(message)));
+  assert.ok(!JSON.stringify(messages).includes(password));
 });
 
 test('只按当前编号的非运行状态完成，接口失败和窗口更换都不会算作完成',async t=>{

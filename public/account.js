@@ -76,13 +76,16 @@ export async function readAccountFile(file, ExcelJS = globalThis.ExcelJS, type =
   return accounts;
 }
 
-export async function runAccountQueue(pending,concurrency,{apiBase,apiKey,rechargeType},signal,refresh=()=>{}) {
+export async function runAccountQueue(pending,concurrency,{apiBase,apiKey,rechargeType,verificationPassword},signal,refresh=()=>{}) {
   // 整批只发送一次，索引按实际提交的行快照映射，不能使用完成顺序或原表格行号。
   const rows = pending.map(({serial:serialNumber,email})=>({serialNumber,email}));
   const unfinished = new Set(pending.keys());
   try {
     const response = await fetch('/api/accounts/open',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({rows,concurrency,apiBase,apiKey,rechargeType}),signal});
+      body:JSON.stringify({
+        rows,concurrency,apiBase,apiKey,rechargeType,
+        ...(typeof verificationPassword === 'string' && verificationPassword ? {verificationPassword} : {}),
+      }),signal});
     if (!response.ok) return (await response.json()).error || '无法启动账号任务';
     let buffer = '';
     for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
@@ -185,7 +188,11 @@ function setupAccounts() {
     const {signal} = controller;
     refresh();
     try {
-      const error = await runAccountQueue(pending,concurrency,{...browserConnection(fileBrowser,settings),rechargeType:fileBrowser},signal,refresh);
+      const error = await runAccountQueue(pending,concurrency,{
+        ...browserConnection(fileBrowser,settings),
+        rechargeType:fileBrowser,
+        verificationPassword:typeof settings.verificationPassword === 'string' ? settings.verificationPassword : '',
+      },signal,refresh);
       if (error) showError(error);
     }
     finally { controller = null; refresh(); }

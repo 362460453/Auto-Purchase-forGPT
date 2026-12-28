@@ -3332,5 +3332,6 @@ export async function runUpgradeJob({
 
 // 账号页只共享窗口通信、操作和登录状态读取，不调用充值或续费任务。
 export const accountBrowser = {
-  runWithTaskBudget, connectCdp, createChatGptTarget, getTargets, readAdsPowerLoginState, evaluate, mouseClick, typeAccountEmail, clearFocusedField, dispatchKey,
+  runWithTaskBudget, connectCdp, createChatGptTarget, getTargets, readAdsPowerLoginState, evaluate, mouseClick,
+  typeAccountEmail, typeWithKeyboard, clearFocusedField, dispatchKey,
 };
