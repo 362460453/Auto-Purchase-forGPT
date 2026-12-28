@@ -171,18 +171,22 @@ export function inspectEmailStep(expected, expectedPassword = '') {
       passwordInvalid: field?.getAttribute('aria-invalid') === 'true',
     };
   }
-  const headings = shown(document,'h1,h2,[role="heading"]');
-  if (auth && headings.some(node=>/^(check your inbox|请查收邮件|查看收件箱)$/i.test(node.innerText.trim()))) {
-    const tokens = (document.body?.innerText || '').toLowerCase().split(/\s+/);
-    const hasAccount = tokens.includes(expected.toLowerCase());
-    const otherAccount = !hasAccount && tokens.some(token=>/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(token));
-    const choices = shown(document,'button,a,[role="button"]').filter(node=>
+  // 邮箱验证可能直接在首页弹窗中显示，邮箱与操作按钮必须属于同一个可见弹窗。
+  const dialogSelector = 'dialog[open],[role="dialog"],[aria-modal="true"]';
+  const dialogs = home ? shown(document,dialogSelector) : [];
+  const inboxScope = auth ? document : dialogs.length === 1 ? dialogs[0] : null;
+  if (inboxScope && shown(inboxScope,'h1,h2,[role="heading"]').some(node=>
+    /^(check your inbox|请查收邮件|查看收件箱)$/i.test(node.innerText.trim()))) {
+    const tokens = ((auth ? document.body : inboxScope)?.innerText || '').toLowerCase().split(/\s+/);
+    const hasAccount = tokens.includes(expectedEmail);
+    const otherAccount = tokens.some(token=>token !== expectedEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(token));
+    const choices = shown(inboxScope,'button,a,[role="button"]').filter(node=>
       /^(continue with password|使用密码继续|改用密码继续)$/i.test(node.innerText.trim()));
-    return {next:true,inbox:true,otherAccount,passwordChoice:hasAccount && choices.length === 1 ? point(choices[0]) : null};
+    return {next:true,inbox:true,otherAccount,passwordChoice:hasAccount && !otherAccount && choices.length === 1 ? point(choices[0]) : null};
   }
-  const dialogs = shown(document,'dialog[open],[role="dialog"],[aria-modal="true"]').filter(dialog=>
+  const loginDialogs = dialogs.filter(dialog=>
     shown(dialog,'h1,h2,[role="heading"]').some(heading=>/^(log in or sign up|登录或注册)$/i.test(heading.innerText.trim())));
-  const scope = home ? (dialogs.length === 1 ? dialogs[0] : null) : document;
+  const scope = home ? (loginDialogs.length === 1 ? loginDialogs[0] : null) : document;
   const fields = home && !scope ? [] : shown(scope,'input[type="email"],input[name="email"]');
   const next = shown(document,'input[type="password"],input[autocomplete="one-time-code"]').length > 0
     || (auth && /^\/(?:email-verification|mfa|log-in\/password)(?:\/|$)/.test(location.pathname));
@@ -211,7 +215,7 @@ async function waitForPasswordEntry(page,{readForm,signal,report,browser,pause})
     const state = await readForm();
     signal.throwIfAborted();
     if (state.otherAccount) return '验证页面的邮箱与当前行不一致，已停止';
-    if (state.passwordReady || state.verification || state.avatar) return '';
+    if (state.passwordReady || state.verification || state.avatar || state.allSet) return '';
     if (!clicked && samePoint(previousPoint,state.passwordChoice)) {
       clicked = true;
       await browser.mouseClick(page,state.passwordChoice);
@@ -231,7 +235,7 @@ async function fillConfiguredPassword(page,{verificationPassword,signal,report,b
     signal.throwIfAborted();
     const state = await readForm();
     signal.throwIfAborted();
-    if (state.avatar || state.verification) return '';
+    if (state.avatar || state.verification || state.allSet) return '';
     if (!state.passwordReady) return '';
     if (typed && state.passwordInvalid) return '密码验证被拒绝，请检查设置中的身份验证密码';
     if (!state.passwordField) {
@@ -283,13 +287,25 @@ async function continueAfterPassword(page, options) {
 // 账号任务只认当前官网标签的个人菜单或折叠头像，普通套餐文字和升级按钮不算。
 const avatarExpression = `location.origin === 'https://chatgpt.com' && (${inspectProfileMenu.toString()})().point?.priority > 0`;
 
+// 仅匹配官网首页的完成确认页，普通 Continue、验证码表单和对话内容不能触发刷新。
+function isAccountAllSet() {
+  if (location.origin !== 'https://chatgpt.com' || location.pathname !== '/' || location.hash) return false;
+  const text = document.body?.innerText || '';
+  if (!/^\s*you['’]re all set\s*$/im.test(text) || !/by continuing, you agree to our terms/i.test(text.replace(/\s+/g,' '))) return false;
+  const visible = node=>node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+  if ([...document.querySelectorAll('input,textarea,[contenteditable="true"]')].some(visible)) return false;
+  return [...document.querySelectorAll('button,[role="button"]')].some(node=>visible(node) && /^continue$/i.test(node.innerText.trim()));
+}
+
+const allSetExpression = `(${isAccountAllSet.toString()})()`;
+
 export async function submitAccountEmail(page, {email,verificationPassword='',signal,report,browser,pause=wait,onAvatar=()=>{}}) {
   const read = expression=>browser.evaluate(page,expression).catch(error=>{
     if (navigationInterrupted(error)) return {};
     throw error;
   });
   const readForm = async()=>{
-    const state = await read(`${avatarExpression} ? {avatar:true} : (${inspectEmailStep.toString()})(${JSON.stringify(email)}, ${JSON.stringify(verificationPassword || '')})`);
+    const state = await read(`${allSetExpression} ? {allSet:true} : ${avatarExpression} ? {avatar:true} : (${inspectEmailStep.toString()})(${JSON.stringify(email)}, ${JSON.stringify(verificationPassword || '')})`);
     if (state.avatar) onAvatar();
     return state;
   };
@@ -307,7 +323,7 @@ export async function submitAccountEmail(page, {email,verificationPassword='',si
       if (!state.passwordEmailMatches) return '无法确认密码页的邮箱与当前行一致，请核对窗口';
       return continueAfterPassword(page, passwordOptions);
     }
-    if (state.avatar || state.verification) return '';
+    if (state.avatar || state.verification || state.allSet) return '';
     if (state.inbox) return awaitPassword();
     if (state.next) return '窗口已在邮箱提交后的页面，请核对当前进度';
     if (state.field) {
@@ -352,13 +368,53 @@ export async function submitAccountEmail(page, {email,verificationPassword='',si
 }
 
 export async function monitorAccount(page, {signal, report, browser, pause=wait, manual=false}) {
-  let clicked = false, previous;
+  let clicked = false, previous, attempts = 0, beforeReload, requestedAt;
+  // 确认页稳定停留 5 秒才允许补刷一次，避免慢加载时反复打断跳转。
+  const retryDelay = 5000;
+  let stableSince, stableOrigin;
   for (;;) {
     signal.throwIfAborted();
     if (page.socket && page.socket.readyState !== WebSocket.OPEN) return '确认登录头像前登录页已断开';
     let prompt;
     try {
-      if (await browser.evaluate(page,avatarExpression)) return '';
+      // 指令返回只代表浏览器收到请求。原标签的文档时间变化才能证明页面重新加载。
+      const avatar = attempts ? `location.pathname === '/' && (${avatarExpression})` : avatarExpression;
+      // 资料页只提示人工填写，不读取或记录姓名和年龄。
+      const state = await browser.evaluate(page,`location.origin === 'https://auth.openai.com'
+        && [...document.querySelectorAll('h1,h2,[role="heading"]')].some(h=>h.innerText.trim()==='How old are you?')
+        ? 'profile-details' : ${allSetExpression}
+        ? {allSet:true,origin:performance.timeOrigin,ready:document.readyState === 'complete'} : (${avatar})`);
+      if (state === true) return '';
+      if (state === 'profile-details') {
+        previous = stableOrigin = undefined;
+        report('verifying','请在对应窗口填写姓名和实际年龄并点击 Continue，完成后自动检查首页头像');
+        await pause(1000,undefined,{signal});
+        continue;
+      }
+      if (state?.allSet) {
+        signal.throwIfAborted();
+        previous = undefined;
+        const now = Date.now();
+        if (!state.ready || stableOrigin !== state.origin) {
+          stableOrigin = state.origin;
+          stableSince = now;
+        }
+        const loaded = attempts && state.origin !== beforeReload;
+        if (!attempts || (attempts === 1 && state.ready && now - Math.max(stableSince,requestedAt) >= retryDelay)) {
+          attempts++;
+          beforeReload = state.origin;
+          requestedAt = now;
+          report('verifying',attempts === 1 ? '已识别登录确认页，正在请求刷新' : '确认页仍在，正在补刷一次');
+          await page.command('Page.reload');
+          report('verifying','浏览器已接收第 ' + attempts + ' 次刷新请求，等待首页头像');
+        } else {
+          const detail = loaded ? '页面已重新加载，仍在确认页' : '尚未确认页面重新加载';
+          report('verifying',detail + (attempts === 2 && now - requestedAt >= retryDelay ? '，请人工确认，继续等待首页头像' : '，等待首页头像'));
+        }
+        await pause(1000,undefined,{signal});
+        continue;
+      }
+      stableOrigin = undefined;
       // 没有头像时才读取人工处理提示，不用其他页面状态判定成功。
       await browser.readAdsPowerLoginState(page,true);
     } catch (error) {
