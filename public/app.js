@@ -36,8 +36,8 @@ const settings = {
   moreLoginApiKey: typeof stored.moreLoginApiKey === 'string' ? stored.moreLoginApiKey : '',
   verificationPassword: typeof stored.verificationPassword === 'string' ? stored.verificationPassword : '',
 };
-// 沿用原地址池名称，按州筛选后整条抽取，街道、城市、州和邮编始终配套。
-const OR_BILLING_ADDRESSES = Object.freeze([
+// 全部州共用一个地址池，按地址整条抽取，街道、城市、州和邮编始终配套。
+const BILLING_ADDRESSES = Object.freeze([
   { street: '2219 School Street', city: 'Salem', state: 'OR', zip: '97463' },
   { street: '819 E 3rd Street', city: 'Eugene', state: 'OR', zip: '97302' },
   { street: '279 Bud View', city: 'Amity', state: 'OR', zip: '97496' },
@@ -68,11 +68,6 @@ const OR_BILLING_ADDRESSES = Object.freeze([
   { street: '100 Biddle Ave', city: 'Newark', state: 'DE', zip: '19702' },
   { street: '808 Middleford Rd #5', city: 'Seaford', state: 'DE', zip: '19973' },
 ].map(address => Object.freeze(address)));
-const billingStateDirectory = {
-  OR: { label: 'Oregon / 俄勒冈州', addresses: OR_BILLING_ADDRESSES.filter(address => address.state === 'OR') },
-  GA: { label: 'Georgia / 佐治亚州', addresses: OR_BILLING_ADDRESSES.filter(address => address.state === 'GA') },
-  DE: { label: 'Delaware / 特拉华州', addresses: OR_BILLING_ADDRESSES.filter(address => address.state === 'DE') },
-};
 const givenNames = ['James', 'Michael', 'Robert', 'David', 'William', 'John', 'Daniel', 'Matthew', 'Andrew', 'Joseph', 'Christopher', 'Ryan', 'Brian', 'Kevin', 'Jason', 'Eric', 'Mark', 'Thomas', 'Scott', 'Jeffrey', 'Mary', 'Jennifer', 'Linda', 'Patricia', 'Elizabeth', 'Barbara', 'Susan', 'Jessica', 'Sarah', 'Karen', 'Nancy', 'Lisa', 'Betty', 'Margaret', 'Sandra', 'Ashley', 'Kimberly', 'Emily', 'Donna', 'Michelle'];
 const familyNames = ['Smith', 'Johnson', 'Williams', 'Brown', 'Jones', 'Miller', 'Davis', 'Wilson', 'Anderson', 'Taylor', 'Thomas', 'Moore', 'Martin', 'Jackson', 'Thompson', 'White', 'Harris', 'Clark', 'Lewis', 'Walker', 'Hall', 'Allen', 'Young', 'King', 'Wright', 'Scott', 'Green', 'Baker', 'Adams', 'Nelson', 'Hill', 'Ramirez', 'Campbell', 'Mitchell', 'Roberts', 'Carter', 'Phillips', 'Evans', 'Turner', 'Parker'];
 
@@ -102,16 +97,16 @@ function csvRows(text, type) {
 }
 function randomInt(maxExclusive) {
   const values = new Uint32Array(1);
-  crypto.getRandomValues(values);
+  // 丢弃不足一个完整分组的尾数，确保每条地址被选中的概率相同。
+  const limit = Math.floor(2 ** 32 / maxExclusive) * maxExclusive;
+  do { crypto.getRandomValues(values); } while (values[0] >= limit);
   return values[0] % maxExclusive;
 }
 function pick(list) {
   return list[randomInt(list.length)];
 }
-function generateBillingAddress(state) {
-  const directory = billingStateDirectory[state];
-  if (!directory) throw new Error(`不支持的 Billing 地址州：${state}`);
-  const address = pick(directory.addresses);
+function generateBillingAddress() {
+  const address = pick(BILLING_ADDRESSES);
   return {
     billingName: `${pick(givenNames)} ${pick(familyNames)}`,
     billingAddressLine1: address.street,
@@ -122,19 +117,9 @@ function generateBillingAddress(state) {
     billingCountry: 'US',
   };
 }
-function renderBillingStates() {
-  const select = $('#billing-state');
-  const currentState = select.value || 'OR';
-  const states = Object.keys(billingStateDirectory);
-  select.innerHTML = states.map((state) => `<option value="${escapeHtml(state)}">${escapeHtml(billingStateDirectory[state].label)}</option>`).join('');
-  select.value = states.includes(currentState) ? currentState : 'OR';
-}
-function bindBillingAddresses(taskRows, state) {
-  return taskRows.map((row) => {
-    const address = generateBillingAddress(state);
-    // 地址在导入时从所选州常量池整条抽取并固定到当前任务行，执行和手动重试都复用同一地址，禁止跨行临时换地址。
-    return {...row, ...address, billingRegionLabel: billingStateDirectory[state]?.label || state};
-  });
+function bindBillingAddresses(taskRows) {
+  // 仅导入时分配，重试和从本行继续都复用首次绑定的地址。
+  return taskRows.map(row => ({...row, ...generateBillingAddress()}));
 }
 function billingAddressText(row) {
   return [row.billingName, row.billingAddressLine1, row.billingAddressLine2, row.billingCity, row.billingState, row.billingPostalCode, 'United States']
@@ -236,7 +221,7 @@ function renderRows() {
   }).join('');
   $('#export-results').disabled = rows.length === 0 || exportRunning;
   $('#export-results').textContent = exportRunning ? '正在导出…' : '导出 Excel';
-  for (const control of document.querySelectorAll('#purchase-option, #csv-file, #billing-state, #concurrency, input[name=planAmount], input[name=multiplier], input[name=additionalOptions]')) control.disabled = jobRunning || (control.id==='purchase-option'&&!fingerprint) || (['planAmount','multiplier'].includes(control.name)&&!purchaseSelected()) || (control.name === 'additionalOptions' && ['accountCheck', 'invoice', 'cpa', '2fa'].includes(control.value) && !fingerprint);
+  for (const control of document.querySelectorAll('#purchase-option, #csv-file, #concurrency, input[name=planAmount], input[name=multiplier], input[name=additionalOptions]')) control.disabled = jobRunning || (control.id==='purchase-option'&&!fingerprint) || (['planAmount','multiplier'].includes(control.name)&&!purchaseSelected()) || (control.name === 'additionalOptions' && ['accountCheck', 'invoice', 'cpa', '2fa'].includes(control.value) && !fingerprint);
   $('#task-count').textContent = `${rows.length} 条`;
   $('#task-table-wrap').classList.toggle('scrollable', rows.length > 10);
   $('#task-list').hidden = rows.length===0; $('#start').disabled = jobRunning || !hasExecutionSelection() || rows.length === 0 || !rows.some((_, index) => canRetryRow(index)); $('#retry-failed').disabled = jobRunning || retryIndexes().length === 0; $('#stop-all').disabled = !jobRunning || stopRequested;
@@ -339,11 +324,11 @@ $('#csv-file').addEventListener('change', async (event) => {
     if (importedRows.length > 100) throw new Error('单次最多支持 100 条记录');
     activeResultAccess = null;
     resultAccesses = [];
-    rows = bindBillingAddresses(importedRows, $('#billing-state').value);
+    rows = bindBillingAddresses(importedRows);
     rowStates.length = rows.length;
     rowStates.fill({});
     failedIndexes = [];
-    $('#file-name').textContent = `${file.name} · ${rows.length} 条 · ${browserNames[mode]} · ${$('#billing-state').selectedOptions[0].textContent}`;
+    $('#file-name').textContent = `${file.name} · ${rows.length} 条 · ${browserNames[mode]} · 全部州随机分配`;
     $('#validation').hidden = true;
     renderRows();
   } catch (error) {
@@ -804,4 +789,3 @@ $('#stop-all').addEventListener('click', async () => {
     $('#validation').textContent = '终止排队任务失败';
   }
 });
-renderBillingStates();

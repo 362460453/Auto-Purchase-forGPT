@@ -94,8 +94,7 @@ adsPowerSerialNumber,email,cardNumber,expires_at,cvv
 
 Billing 地址规则：
 
-- 页面通过“Billing 地址州”下拉框选州，默认 `OR / Oregon`。
-- 导入 CSV 时，为每条任务按当前所选州立即随机生成一条 Billing 地址并固定绑定。
+- 导入 CSV 时，每条任务从所有州共用的地址池中等概率抽取一整条账单地址并固定绑定，不按州筛选。
 - Billing 地址显示在任务表格 CVV 后面。
 - 执行和手动重试必须复用该行第一次绑定的地址，禁止跨行借用卡、账号或地址，禁止在重试时临时换地址。
 - `billingCountry` 固定为 `US`。
