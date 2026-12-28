@@ -1,3 +1,4 @@
+import {profileStep} from './account-profile.mjs';
 import {preparePageInput} from './page-focus.mjs';
 import {setTimeout as wait} from 'node:timers/promises';
 import {startAdsPowerProfile,stopAdsPowerProfile} from './adspower.mjs';
@@ -182,7 +183,9 @@ export function inspectEmailStep(expected, expectedPassword = '') {
     const otherAccount = tokens.some(token=>token !== expectedEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(token));
     const choices = shown(inboxScope,'button,a,[role="button"]').filter(node=>
       /^(continue with password|使用密码继续|改用密码继续)$/i.test(node.innerText.trim()));
-    return {next:true,inbox:true,otherAccount,passwordChoice:hasAccount && !otherAccount && choices.length === 1 ? point(choices[0]) : null};
+    return {next:true,inbox:true,otherAccount,
+      inboxPage:[location.origin,location.pathname,globalThis.performance?.timeOrigin].join('|'),
+      passwordChoice:hasAccount && !otherAccount && choices.length === 1 ? point(choices[0]) : null};
   }
   const loginDialogs = dialogs.filter(dialog=>
     shown(dialog,'h1,h2,[role="heading"]').some(heading=>/^(log in or sign up|登录或注册)$/i.test(heading.innerText.trim())));
@@ -207,23 +210,38 @@ export function inspectEmailStep(expected, expectedPassword = '') {
 const navigationInterrupted = error=>/execution context was destroyed|cannot find context|inspected target navigated/i.test(error.message);
 const samePoint = (a,b)=>a && b && Math.hypot(a.x-b.x,a.y-b.y) < 2;
 
-async function waitForPasswordEntry(page,{readForm,signal,report,browser,pause}) {
-  // 慢网络下验证页可能很晚才出现，每三秒重读一次，沿用账号行的截止时间。
-  let previousPoint, clicked = false;
+// 每行跨登录和人工验证阶段共用记录。换文档、路由或经过密码框才算新一轮，按钮短暂消失不重置。
+function passwordChoiceTracker() {
+  let previous, clickedPage, count = 0;
+  return async (state,page,{browser,signal,report})=>{
+    if (state.passwordReady) clickedPage = undefined;
+    const key = state.inboxPage || 'inbox';
+    const stable = previous?.key === key && samePoint(previous.point,state.passwordChoice);
+    previous = state.inbox ? {key,point:state.passwordChoice} : undefined;
+    if (!state.inbox || state.otherAccount || !state.passwordChoice) return false;
+    if (clickedPage === key || count >= 2) {
+      report('waiting',count >= 2 ? '已两次选择使用密码继续，请核对验证页面' : '已点使用密码继续，等待密码框');
+    } else if (stable) {
+      signal.throwIfAborted();
+      clickedPage = key;
+      count++;
+      await browser.mouseClick(page,state.passwordChoice);
+      report('waiting',count === 1 ? '已点使用密码继续，等待密码框' : '再次出现收件箱，已点使用密码继续');
+    } else report('waiting','已识别使用密码继续，正在核对按钮位置');
+    return true;
+  };
+}
+
+async function waitForPasswordEntry(page,options) {
+  const {readForm,signal,report,pause,trackChoice} = options;
   for (;;) {
     signal.throwIfAborted();
     const state = await readForm();
     signal.throwIfAborted();
     if (state.otherAccount) return '验证页面的邮箱与当前行不一致，已停止';
+    const handled = await trackChoice(state,page,options);
     if (state.passwordReady || state.verification || state.avatar || state.allSet) return '';
-    if (!clicked && samePoint(previousPoint,state.passwordChoice)) {
-      clicked = true;
-      await browser.mouseClick(page,state.passwordChoice);
-      report('waiting','已点使用密码继续，等待密码框');
-    } else if (!clicked) {
-      report('waiting','等待使用密码继续按钮，每 3 秒检查一次');
-    }
-    previousPoint = state.passwordChoice;
+    if (!handled) report('waiting','等待使用密码继续按钮，每 3 秒检查一次');
     await pause(3000,undefined,{signal});
   }
 }
@@ -299,7 +317,7 @@ function isAccountAllSet() {
 
 const allSetExpression = `(${isAccountAllSet.toString()})()`;
 
-export async function submitAccountEmail(page, {email,verificationPassword='',signal,report,browser,pause=wait,onAvatar=()=>{}}) {
+export async function submitAccountEmail(page, {email,verificationPassword='',signal,report,browser,pause=wait,trackChoice=passwordChoiceTracker(),onAvatar=()=>{}}) {
   const read = expression=>browser.evaluate(page,expression).catch(error=>{
     if (navigationInterrupted(error)) return {};
     throw error;
@@ -311,7 +329,7 @@ export async function submitAccountEmail(page, {email,verificationPassword='',si
   };
   const passwordOptions = {verificationPassword,signal,report,browser,pause,readForm};
   const awaitPassword = async()=>{
-    const reason = await waitForPasswordEntry(page,{readForm,signal,report,browser,pause});
+    const reason = await waitForPasswordEntry(page,{readForm,signal,report,browser,pause,trackChoice});
     if (reason) return reason;
     return continueAfterPassword(page, passwordOptions);
   };
@@ -367,7 +385,8 @@ export async function submitAccountEmail(page, {email,verificationPassword='',si
   }
 }
 
-export async function monitorAccount(page, {signal, report, browser, pause=wait, manual=false}) {
+export async function monitorAccount(page, {signal, report, browser, pause=wait, manual=false, email, trackChoice=passwordChoiceTracker()}) {
+  const handleProfile = profileStep();
   let clicked = false, previous, attempts = 0, beforeReload, requestedAt;
   // 确认页稳定停留 5 秒才允许补刷一次，避免慢加载时反复打断跳转。
   const retryDelay = 5000;
@@ -379,7 +398,7 @@ export async function monitorAccount(page, {signal, report, browser, pause=wait,
     try {
       // 指令返回只代表浏览器收到请求。原标签的文档时间变化才能证明页面重新加载。
       const avatar = attempts ? `location.pathname === '/' && (${avatarExpression})` : avatarExpression;
-      // 资料页只提示人工填写，不读取或记录姓名和年龄。
+      // 资料页和验证码页分开处理，提交后仍需识别登录头像。
       const state = await browser.evaluate(page,`location.origin === 'https://auth.openai.com'
         && [...document.querySelectorAll('h1,h2,[role="heading"]')].some(h=>h.innerText.trim()==='How old are you?')
         ? 'profile-details' : ${allSetExpression}
@@ -387,7 +406,7 @@ export async function monitorAccount(page, {signal, report, browser, pause=wait,
       if (state === true) return '';
       if (state === 'profile-details') {
         previous = stableOrigin = undefined;
-        report('verifying','请在对应窗口填写姓名和实际年龄并点击 Continue，完成后自动检查首页头像');
+        report('verifying',await handleProfile(page,{browser,signal,pause}));
         await pause(1000,undefined,{signal});
         continue;
       }
@@ -415,6 +434,15 @@ export async function monitorAccount(page, {signal, report, browser, pause=wait,
         continue;
       }
       stableOrigin = undefined;
+      // 验证阶段仍可能再次出现密码入口，只检查同一邮箱，不再次提交密码或验证码。
+      if (email) {
+        const form = await browser.evaluate(page,`(${inspectEmailStep.toString()})(${JSON.stringify(email)})`);
+        if (form.otherAccount) return '验证页面的邮箱与当前行不一致，已停止';
+        if (await trackChoice(form,page,{browser,signal,report})) {
+          await pause(1000,undefined,{signal});
+          continue;
+        }
+      }
       // 没有头像时才读取人工处理提示，不用其他页面状态判定成功。
       await browser.readAdsPowerLoginState(page,true);
     } catch (error) {
@@ -531,11 +559,12 @@ export async function openAccount(config, browser, report, signal, onWindow = ()
     await preparePageInput(page);
     failure = '登录页连接已断开，请重新打开核对';
     let avatarConfirmed = false;
+    const trackChoice = passwordChoiceTracker();
     if (config.email) {
       const reason = await submitAccountEmail(page,{
         email:config.email,
         verificationPassword:config.verificationPassword || '',
-        signal,report,browser,
+        signal,report,browser,trackChoice,
         onAvatar:()=>{avatarConfirmed=true;},
       });
       if (reason) return reason;
@@ -543,7 +572,7 @@ export async function openAccount(config, browser, report, signal, onWindow = ()
     signal.throwIfAborted();
     // 人工验证阶段接管原端口锁，仅重连原标签，不沿用自动操作的十分钟计时。
     occupiedPort = undefined;
-    return {port,endpoint:ws.href,avatarConfirmed};
+    return {port,endpoint:ws.href,avatarConfirmed,trackChoice};
   } catch { return failure; }
   finally {
     try { page?.close(); }
@@ -551,7 +580,7 @@ export async function openAccount(config, browser, report, signal, onWindow = ()
   }
 }
 
-async function confirmAccount(config, {port,endpoint,avatarConfirmed}, browser, signal, report) {
+async function confirmAccount(config, {port,endpoint,avatarConfirmed,trackChoice}, browser, signal, report) {
   const options = {...config,signal};
   let page;
   const disconnect = ()=>page?.close();
@@ -560,7 +589,7 @@ async function confirmAccount(config, {port,endpoint,avatarConfirmed}, browser, 
     if (!avatarConfirmed) {
       page = await browser.connectCdp(endpoint);
       signal.addEventListener('abort',disconnect,{once:true});
-      const reason = await monitorAccount(page,{signal,report,browser,manual:Boolean(config.email)});
+      const reason = await monitorAccount(page,{signal,report,browser,manual:Boolean(config.email),email:config.email,trackChoice});
       if (reason) return reason;
     }
     // 关窗前再次核对编号和端口。提前关窗或窗口被替换都不能触发关闭指令。
