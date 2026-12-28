@@ -1,3 +1,4 @@
+import {embedImages} from './cell-images.js';
 import { buildRenewalResultsRows, buildResultsRows } from './task-export.js';
 // 随控制台加载本地组件，服务关闭后已在页面内存中的 CPA/Key 仍能导出，不依赖 CDN。
 import './vendor/exceljs-4.4.0.min.js';
@@ -48,7 +49,7 @@ async function buildWorkbookWithScreenshots(records, states, {ExcelJS, loadScree
   const imageColumn = records[0].length;
   records.slice(1).forEach(record => record.push(''));
   const sheet = addTextSheet(workbook, records, sheetName, widths);
-  let imageCount = 0;
+  const images = [];
   const missingImages = [];
   // 按原任务行序号绑定图片；单张图片失效不丢弃其他账号结果，也不修改页面里的任务状态。
   for (let index = 0; index < records.length - 1; index++) {
@@ -60,27 +61,27 @@ async function buildWorkbookWithScreenshots(records, states, {ExcelJS, loadScree
     }
     try {
       const {bytes, width, height} = await loadScreenshot(state.screenshotUrl);
-      // 表内只展示紧凑缩略图，仍嵌入原始 PNG，用户在 Excel 放大图片时保留清晰度。
       const scale = Math.min(1, 220 / width, 120 / height);
-      const displayWidth = width * scale, displayHeight = height * scale;
-      row.height = Math.max(32, (displayHeight + 8) * 0.75);
-      const imageId = workbook.addImage({buffer:bytes,extension:'png'});
-      sheet.addImage(imageId, {tl:{col:imageColumn - 1 + 0.01,row:index + 1.02},ext:{width:displayWidth,height:displayHeight},editAs:'oneCell'});
-      imageCount++;
+      row.height = Math.max(32, (height * scale + 8) * 0.75);
+      const cell = row.getCell(imageColumn);
+      cell.numFmt = 'General';
+      // Excel 和新版 WPS 均通过 vm 元数据读取单元格里的原图。
+      cell.value = {error:'#VALUE!'};
+      images.push({address:cell.address, bytes});
     } catch {
       missingImages.push(index + 1);
       row.getCell(screenshotStatusColumn).value = '已截图；导出时图片不可用';
       row.getCell(imageColumn).value = '图片读取失败或已清理，请重新截图后导出';
     }
   }
-  return {workbook, imageCount, missingImages};
+  return {workbook, images, sheetId:sheet.id, imageCount:images.length, missingImages};
 }
 
 export async function buildResultsExcel(rows, states, pendingSubscriptionType = '', options = {}) {
   const ExcelJS = options.ExcelJS || globalThis.ExcelJS;
   if (!ExcelJS?.Workbook) throw exportError('Excel 导出组件未就绪，请检查本地服务');
-  const {workbook, imageCount, missingImages} = await buildResultsWorkbook(rows, states, pendingSubscriptionType, {...options,ExcelJS});
-  return encodeWorkbook({workbook, imageCount, missingImages});
+  const result = await buildResultsWorkbook(rows, states, pendingSubscriptionType, {...options,ExcelJS});
+  return encodeWorkbook(result);
 }
 
 export async function buildRenewalResultsExcel(rows, {ExcelJS = globalThis.ExcelJS, loadScreenshot = loadExportScreenshot} = {}) {
@@ -127,9 +128,10 @@ function addTextSheet(workbook, records, sheetName, widths) {
   return sheet;
 }
 
-async function encodeWorkbook({workbook, imageCount, missingImages}) {
+async function encodeWorkbook(result) {
+  const {workbook, imageCount, missingImages} = result;
   try {
-    const buffer = await workbook.xlsx.writeBuffer();
+    const buffer = await embedImages(await workbook.xlsx.writeBuffer(), result);
     return {blob:new Blob([buffer], {type:EXCEL_MIME}), imageCount, missingImages};
   } catch {
     throw exportError('Excel 文件生成失败，当前页面结果仍保留，请重试');

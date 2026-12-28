@@ -90,7 +90,9 @@ test('截图工作目录被清空后仍能读取，发票仅对应原行，历�
     const sheet = workbook.getWorksheet(renewal?'续费明细':'充值明细');
     assert.equal(sheet.rowCount,single?2:3);
     assert.equal(sheet.getRow(sheet.rowCount).getCell(4).value,'fixture-secret');
-    assert.equal(sheet.getImages()[0].range.tl.nativeRow,single?1:2);
+    assert.equal(sheet.getImages().length,0);
+    const zip = await globalThis.JSZip.loadAsync(await blob.arrayBuffer());
+    assert.match(await zip.file('xl/worksheets/sheet2.xml').async('string'),new RegExp(`<c r="E${single?2:3}"[^>]*vm="1">`));
   }
 });
 

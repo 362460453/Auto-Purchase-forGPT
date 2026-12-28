@@ -52,13 +52,13 @@ test('实际 XLSX 往返保留文本、卡号、套餐快照、CPA/Key，并将�
   assert.equal(sheet.getCell('C4').value, 'Pro / $500 / 月');
   assert.ok(!JSON.stringify(sheet.getSheetValues()).includes('DO-NOT-EXPORT'));
   assert.equal(sheet.views[0].ySplit, 1);
-  const images = sheet.getImages();
-  assert.deepEqual(images.map(image=>image.range.tl.nativeRow), [1,3]);
-  assert.ok(images.every(image=>image.range.tl.nativeCol === 14));
-  for (const image of images) {
-    assert.deepEqual(new Uint8Array(workbook.getImage(image.imageId).buffer), bytes);
-    assert.ok(image.range.ext.width <= 220 && image.range.ext.height <= 120);
-  }
+  assert.deepEqual(sheet.getImages(), []);
+  const zip = await globalThis.JSZip.loadAsync(await result.blob.arrayBuffer());
+  const xml = await zip.file('xl/worksheets/sheet1.xml').async('string');
+  assert.match(xml, /<c r="O2"[^>]*vm="1">/);
+  assert.match(xml, /<c r="O4"[^>]*vm="2">/);
+  assert.doesNotMatch(xml, /<c r="O3"[^>]*vm=/);
+  for (const n of [1,2]) assert.deepEqual(await zip.file(`xl/media/image${n}.png`).async('uint8array'), bytes);
   assert.ok(sheet.getRow(2).height <= 96);
   assert.equal(sheet.getColumn(15).width, 34);
   assert.equal(sheet.getRow(3).height, 32);
@@ -142,12 +142,11 @@ test('续费整表和单行保留原行号，账单截图内嵌，图片不可�
     assert.deepEqual(sheet.getRow(2).values.slice(1,11), [
       '3','00102','first@example.invalid','0001234567890123456','ChatGPT Pro 200','已完成','','已完成','已下载','2026-12-11 15:03:09',
     ]);
-    const [image] = sheet.getImages();
-    assert.equal(sheet.getImages().length, 1);
+    assert.equal(sheet.getImages().length, 0);
     assert.equal(result.imageCount, 1);
-    assert.equal(image.range.tl.nativeRow, 1);
-    assert.equal(image.range.tl.nativeCol, 10);
-    assert.deepEqual(new Uint8Array(workbook.getImage(image.imageId).buffer), bytes);
+    const zip = await globalThis.JSZip.loadAsync(await result.blob.arrayBuffer());
+    assert.match(await zip.file('xl/worksheets/sheet1.xml').async('string'), /<c r="K2"[^>]*vm="1">/);
+    assert.deepEqual(await zip.file('xl/media/image1.png').async('uint8array'), bytes);
     if (rows.length > 1) {
       assert.deepEqual(result.missingImages, [2]);
       assert.equal(sheet.getCell('A3').value, '8');
@@ -175,4 +174,28 @@ test('续费历史工作簿保留批次信息与详情页的全部原始记录',
   assert.deepEqual(detail.getRow(3).values.slice(1,8), rows[1].map(String));
   assert.equal(detail.getCell('D2').numFmt, '@');
   assert.equal(detail.getCell('F3').formula, undefined);
+});
+
+test('充值、续费、历史共用原生图片，缺图行不占图片编号', async () => {
+  const states = [{screenshotUrl:'a'}, {}, {screenshotUrl:'b'}];
+  const options = {loadScreenshot:async()=>picture};
+  for (const [result, sheet, col] of [
+    [await buildResultsExcel([{}, {}, {}],states,'',options),1,'O'],
+    [await buildRenewalResultsExcel(states,options),1,'K'],
+    [await buildHistoryExcel([],['截图状态'],[[''],[''],['']],{...options,states}),2,'B'],
+  ]) {
+    const zip = await globalThis.JSZip.loadAsync(await result.blob.arrayBuffer());
+    const xml = await zip.file(`xl/worksheets/sheet${sheet}.xml`).async('string');
+    const links = await zip.file('xl/richData/_rels/richValueRel.xml.rels').async('string');
+    const metadata = await zip.file('xl/metadata.xml').async('string');
+    assert.doesNotMatch(xml, /DISPIMG|<drawing/);
+    assert.match(metadata, /<valueMetadata count="2">/);
+    assert.equal((await reopen(result.blob)).getWorksheet(sheet).getCell(col+'3').value,'无截图');
+    for (const [i,row] of [[1,2],[2,4]]) {
+      assert.match(xml,new RegExp(`<c r="${col}${row}"[^>]*vm="${i}">`));
+      assert.ok(metadata.includes(`<xlrd:rvb i="${i-1}"/>`));
+      assert.ok(links.includes(`Target="../media/image${i}.png"`));
+      assert.deepEqual(await zip.file(`xl/media/image${i}.png`).async('uint8array'),bytes);
+    }
+  }
 });
