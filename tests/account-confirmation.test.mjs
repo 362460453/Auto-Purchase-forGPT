@@ -76,5 +76,5 @@ test('姓名年龄页只提示人工填写，离开后继续检查头像',async(
     location:new URL('https://auth.openai.com/'),document:{querySelectorAll:()=>[{innerText:'How old are you?'}]},
   })};
   assert.equal(await monitorAccount({}, {browser,manual:true,signal:new AbortController().signal,
-    report:(_,message)=>assert.match(message,/姓名和实际年龄/),pause:async()=>{done=true;}}),'');
+    report:(_,message)=>assert.match(message,/姓名和年龄/),pause:async()=>{done=true;}}),'');
 });
