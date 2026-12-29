@@ -2888,9 +2888,9 @@ async function checkAccountHome(page, step) {
       // 导航和重定向会短暂替换页面上下文。明确的认证异常交给当前行处理。
       if (!/execution context was destroyed|cannot find context|inspected target navigated/i.test(error.message)) throw error;
     }
-    // 异步弹窗可能比头像晚出现，间隔一秒连续三次确认正常才算成功。
+    // 头像可能先于失效弹窗出现。至少连续 4 次跨秒确认（约 3 秒），给弹窗渲染留出时间。
     stable = loginStateKind(state) === 'home' ? stable + 1 : 0;
-    return stable >= 3;
+    return stable >= 4;
   }, Boolean, ROW_TIMEOUT_MILLISECONDS, '首页始终未能确认登录状态', 1000);
   return {accountCheckStatus:'completed',accountCheckError:''};
 }

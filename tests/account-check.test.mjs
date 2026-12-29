@@ -91,7 +91,7 @@ test('只打开首页，未登录和迟到的失效弹窗判失败，慢加载�
     const result=await c.runAdditionalBatch({rows,rechargeType,concurrency:2,additionalOptions:['accountCheck'],
       onEvent:e=>events.push({...e,jobId:'fixture',timestamp:new Date().toISOString()})});
     assert.deepEqual(Array.from(result,r=>r.additionalStatus),['completed','failed','failed','failed']);
-    assert.deepEqual(reads,[6,3,1,0]);
+    assert.deepEqual(reads,[7,3,1,0]);
     assert.deepEqual(stops.sort(),['0','1','2','3']);
     assert.deepEqual(navigations,Array(4).fill('https://chatgpt.com/'));
     assert.match(result[3].accountCheckError,/首页打开失败/);
