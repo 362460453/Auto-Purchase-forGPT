@@ -426,6 +426,24 @@ test('新版安全页只接受验证器同行的开启状态，不点击菜单�
   assert.equal(inspect('state',dom).stage,'unavailable');
 });
 
+test('没有开关时只点击唯一的验证器按钮，不点击短信入口',()=>{
+  const dom=domFixture();
+  const button=(text,x)=>({innerText:text,textContent:text,disabled:false,getAttribute:()=>null,
+    getBoundingClientRect:()=>({left:x,top:40,width:180,height:36})});
+  const authenticator=button('Use an authenticator code',20);
+  const sms=button('Add text message',220);
+  dom.document.querySelectorAll=selector=>selector.startsWith('button')?[authenticator,sms]:[];
+  const state=inspect('state',dom);
+  assert.equal(state.stage,'disabled');
+  assert.equal(inspect('toggle',dom).point.x,110);
+  assert.equal(inspect('secret',dom),'');
+  authenticator.disabled=true;
+  assert.equal(inspect('state',dom).stage,'unavailable');
+  authenticator.disabled=false;
+  dom.document.querySelectorAll=selector=>selector.startsWith('button')?[authenticator,authenticator,sms]:[];
+  assert.equal(inspect('toggle',dom).point,null);
+});
+
 test('提交后返回新版已开启状态，确认成功并保留本次已取得的结果',async()=>{
   const f=driverFixture();
   const read=f.driver.read;

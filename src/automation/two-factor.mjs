@@ -91,6 +91,10 @@ export function inspectAuthenticator(action = 'state') {
       }
     }
   }
+  // 部分账号没有开关，安全页直接显示验证器入口；只点这个按钮，不点短信入口。
+  const authenticatorButton = !dialog && !matchingSwitches.length
+    ? exact(document, 'Use an authenticator code') : null;
+  const authenticatorStart = authenticatorButton && point(authenticatorButton) ? authenticatorButton : null;
   const inputs = dialog ? controls(dialog, 'input').filter(node => !node.readOnly && !node.disabled
     && (node.autocomplete === 'one-time-code' || node.inputMode === 'numeric' || node.maxLength === 6 || node.placeholder === '000000'
       || /^6-digit code$/i.test(normalize(node.getAttribute('aria-label') || [...(node.labels || [])].map(label).join(' '))))) : [];
@@ -104,7 +108,8 @@ export function inspectAuthenticator(action = 'state') {
     || keyTab.getAttribute('aria-pressed') === 'true' || keyTab.getAttribute('data-state') === 'active'
     || keyTab.getAttribute('data-state') === 'on');
   const stage = dialog ? inlineSetup ? 'setup' : input ? 'verify' : keyTab ? 'setup' : 'intro'
-    : toggle && enabled !== null ? enabled ? 'enabled' : 'disabled' : 'unavailable';
+    : toggle && enabled !== null ? enabled ? 'enabled' : 'disabled'
+    : authenticatorStart ? 'disabled' : 'unavailable';
   if (action === 'secret') {
     if (!dialog || !keySelected) return '';
     // 仅从已选中的 Key 面板读取。多个候选值时停止，不能从整页猜密钥或使用其他账号资料。
@@ -121,7 +126,7 @@ export function inspectAuthenticator(action = 'state') {
     return unique.length === 1 ? unique[0] : '';
   }
   let node;
-  if (action === 'toggle') node = stage === 'disabled' ? toggle : null;
+  if (action === 'toggle') node = stage === 'disabled' ? toggle || authenticatorStart : null;
   if (action === 'key') node = inlineSetup ? manualKey : keyTab;
   if (action === 'continue') node = dialog ? exact(dialog, inlineSetup ? 'Verify' : 'Continue') : null;
   if (action === 'input') node = input;

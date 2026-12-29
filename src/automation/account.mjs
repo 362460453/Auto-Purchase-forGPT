@@ -45,8 +45,16 @@ export async function findAccountRows(serials,{apiBase,apiKey},signal) {
   const response = await fetch(apiBase + '/api/v2/browser-profile/list',{
     method:'POST',headers,body:JSON.stringify({profile_no:serials,page:1,limit:serials.length}),signal,redirect:'error',
   });
-  const {code,data} = await response.json();
-  if (!response.ok || code !== 0 || !Array.isArray(data?.list)) throw new Error('查询编号失败');
+  const {code,data,msg,message} = await response.json().catch(()=>null) || {};
+  if (!response.ok || code !== 0 || !Array.isArray(data?.list)) {
+    // 只按固定类别反馈，不能回显客户端原始响应中的环境资料。
+    const detail = String(msg || message || '');
+    const limited = response.status===429 || Number(code)===429 || /too many requests?|rate limit|frequen|频繁|限流|请求过快/i.test(detail);
+    const denied = [401,403].includes(response.status) || /unauthoriz|forbidden|api[ _-]?key|权限|密钥/i.test(detail);
+    const reason = limited ? 'AdsPower 查询过于频繁' : denied ? '请检查 AdsPower 接口密钥和权限'
+      : response.status>=500 ? 'AdsPower 服务暂时不可用' : 'AdsPower 环境列表返回异常，请检查客户端版本和接口设置';
+    throw Object.assign(Error(reason),{notice:reason,retryable:limited || (!denied && response.status>=500)});
+  }
   const requested = new Set(serials);
   const matches = new Map();
   for (const profile of data.list) {
@@ -64,7 +72,7 @@ export async function findAccountRows(serials,{apiBase,apiKey},signal) {
 const isLocalAccountRequest = request => /^application\/json(?:;|$)/i.test(request.headers['content-type'] || '')
   && (!request.headers.origin || request.headers.origin === 'http://' + request.headers.host);
 
-export async function handleAccountLookup({request,response,parseBody,send}) {
+export async function handleAccountLookup({request,response,parseBody,send,pause=wait}) {
   response.setHeader('Cache-Control','no-store');
   if (!isLocalAccountRequest(request)) return send(response,403,{error:'请从本机控制台打开'});
   let serials, connection;
@@ -77,13 +85,28 @@ export async function handleAccountLookup({request,response,parseBody,send}) {
   } catch { return send(response,400,{error:'请检查编号列表和本机接口地址'}); }
   const controller = new AbortController();
   response.once('close',()=>controller.abort());
-  // 只等待环境列表接口，不启动浏览器。超时后可修改输入重新查询。
+  // 仅重试只读列表查询，共享原来的 15 秒上限。改动输入后立即取消旧请求和等待。
   const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(15000)]);
+  const delays = [1500,3000];
   try {
-    const rows = await findAccountRows(serials,connection,signal);
-    if (!response.destroyed) send(response,200,{rows});
-  } catch {
-    if (!response.destroyed) send(response,502,{error:'无法查询 AdsPower 环境，请检查本地接口地址、密钥和客户端版本'});
+    for (let attempt=0; ; attempt++) {
+      let rows;
+      try {
+        signal.throwIfAborted();
+        rows = await findAccountRows(serials,connection,signal);
+      } catch (error) {
+        const temporary = error.retryable || error.cause?.code==='ECONNRESET' || error.cause?.code==='UND_ERR_SOCKET';
+        if (!temporary || attempt>=delays.length || signal.aborted) throw error;
+        await pause(delays[attempt],undefined,{signal});
+        continue;
+      }
+      if (!response.destroyed) send(response,200,{rows});
+      return;
+    }
+  } catch (error) {
+    if (controller.signal.aborted || response.destroyed) return;
+    const notice = signal.aborted ? 'AdsPower 环境查询超时' : error.notice || '无法连接 AdsPower，请检查客户端和本地接口地址';
+    send(response,502,{error:notice});
   }
 }
 

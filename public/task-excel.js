@@ -93,13 +93,20 @@ export async function buildRenewalResultsExcel(rows, {ExcelJS = globalThis.Excel
   return encodeWorkbook(result);
 }
 
-export async function buildHistoryExcel(summary, columns, rows, {renewal, states, loadScreenshot, ExcelJS = globalThis.ExcelJS}) {
+export async function buildAccountExcel(records) {
+  const workbook = new globalThis.ExcelJS.Workbook();
+  addTextSheet(workbook, [['原行号','浏览器序号','邮箱','CPA状态','2FA状态','cpa','2fa'],...records],
+    '账号结果',[10,24,36,30,42,48,36]);
+  return encodeWorkbook({workbook,images:[]});
+}
+
+export async function buildHistoryExcel(summary, columns, rows, {renewal, account, states, loadScreenshot, ExcelJS = globalThis.ExcelJS}) {
   if (!ExcelJS?.Workbook) throw exportError('表格组件未就绪，请检查本地服务');
   const workbook = new ExcelJS.Workbook();
   const asText = records => records.map(record => record.map(value => String(value ?? '')));
   addTextSheet(workbook, asText([['项目', '内容'], ...summary]), '批次信息', [22, 50]);
   const result = await buildWorkbookWithScreenshots(asText([columns,...rows]), states, {
-    workbook, ExcelJS, loadScreenshot, sheetName:renewal?'续费明细':'充值明细', imageHeading:'账单截图',
+    workbook, ExcelJS, loadScreenshot, sheetName:account?'账号明细':renewal?'续费明细':'充值明细', imageHeading:'账单截图',
     widths:[10, 18, 36, 24, 17, 55, 24, 24, 32, 32, 32, 32, 38, 42, 34],
   });
   return encodeWorkbook(result);

@@ -1,4 +1,6 @@
-import {historyHeaders,rememberHistoryRows,loadRecentHistory} from './task-history.js';
+import {buildAccountExcel} from './task-excel.js';
+import {cpaStatusText,twoFactorStatusText} from './task-export.js';
+import {saveBlob,historyHeaders,rememberHistoryRows,loadRecentHistory} from './task-history.js';
 import {parseCsv} from './csv.js';
 import { BROWSER_SERIAL_COLUMN, browserConnection, browserSupportsAllPages, selectedBrowser, setBrowserSelectionBusy } from './browser-selection.js';
 import './vendor/exceljs-4.4.0.min.js';
@@ -46,6 +48,10 @@ export async function readAccountFile(file, ExcelJS = globalThis.ExcelJS, type =
     if (!records.length) continue;
     const [header,...data] = records;
     const rawNames = header.values.map(value=>value.toLowerCase());
+    const mailColumn = rawNames.indexOf('mailaccess');
+    if (mailColumn !== rawNames.lastIndexOf('mailaccess')) throw Error('mailAccess 列重复');
+    // 兼容旧模板的独立 mailAccess 列，登录和检查均不发送。
+    const mailField = values=>values[mailColumn] ? {mailAccess:values[mailColumn]} : {};
     if (type === 'bit') {
       const ids = rawNames.map((name,i)=>['bitbrowserid','id',columns[0],'浏览器序号'].includes(name)?i:-1).filter(i=>i>=0);
       const mail = rawNames.findIndex(name=>['邮箱','email'].includes(name));
@@ -56,7 +62,7 @@ export async function readAccountFile(file, ExcelJS = globalThis.ExcelJS, type =
         if (!key || (serial && !/^[a-zA-Z0-9_-]+$/.test(serial)) || serials.has(key)) throw Error(`${label}第 ${number} 行的窗口标识无效或重复`);
         if (accounts.length === 100) throw Error('一次最多导入 100 个窗口');
         serials.add(key);
-        accounts.push({serial,email,lookupOnStart:!email});
+        accounts.push({serial,email,...mailField(values),lookupOnStart:!email});
       }
       continue;
     }
@@ -84,7 +90,7 @@ export async function readAccountFile(file, ExcelJS = globalThis.ExcelJS, type =
       if (accounts.length === 100) throw new Error('一次最多导入 100 个窗口');
       serials.add(serial);
       // 账号资料在本机解析，后三列只保留有无，不保留原值。
-      accounts.push({serial,email,hasPassword:Boolean(password),hasTwoFactor:Boolean(twoFactor),hasQuickCode:Boolean(quickCode)});
+      accounts.push({serial,email,...mailField(values),hasPassword:Boolean(password),hasTwoFactor:Boolean(twoFactor),hasQuickCode:Boolean(quickCode)});
     }
   }
   if (!accounts.length) throw new Error('文件中没有账号记录');
@@ -125,11 +131,14 @@ export async function runAccountQueue(pending,concurrency,{apiBase,apiKey,rechar
 
 function setupAccounts() {
   const get = id=>document.getElementById('account-' + id);
-  const checking = ()=>get('mode').value === 'check';
-  const supported = ()=>browserSupportsAllPages() || (checking() && selectedBrowser()==='bit');
+  const mode = ()=>get('mode').value || 'login';
+  const checking = ()=>mode()==='check';
+  const tasks = {check:['accountCheck'],cpa:['cpa'],'2fa':['2fa'],both:['cpa','2fa']};
+  const exporting = ()=>['cpa','2fa','both'].includes(mode());
+  const supported = ()=>browserSupportsAllPages() || (mode()!=='login' && selectedBrowser()==='bit');
   const sourceNote = get('source-note').textContent;
   const loginHint = get('hint').textContent;
-  let checkBatch;
+  let activeBatch;
   const labels = {running:'检查中',queued:'排队中',pending:'待执行',opening:'打开中',waiting:'等待确认',verifying:'等待人工验证',closing:'正在关闭',manual:'等待手动关闭',failed:'未通过',
     completed:'已完成',stopped:'已停止',unavailable:'无法执行'};
   const isComplete = row=>row.status === 'completed';
@@ -140,6 +149,8 @@ function setupAccounts() {
     get('summary').textContent = '已完成 ' + done + ' / ' + rows.length;
     const busy = importing || Boolean(controller) || Boolean(lookup);
     setBrowserSelectionBusy('account',busy);
+    get('requery').hidden = !queryFailed || selectedBrowser()!=='ads';
+    get('requery').disabled = busy;
     get('file').disabled = busy || !supported();
     get('ids').disabled = importing || Boolean(controller) || !supported();
     get('concurrency').disabled = busy;
@@ -148,12 +159,15 @@ function setupAccounts() {
       row.button.disabled = busy || !canRun(row);
       row.continueButton.disabled = busy || index > lastRunnable;
     });
-    get('mode').disabled = busy || selectedBrowser()==='bit';
-    get('source-note').textContent = checking() ? '支持导入账号文件或逐行粘贴浏览器序号。检查只使用当前窗口的登录状态。' : sourceNote;
-    get('hint').textContent = checking() ? '只检查首页登录状态，未登录或会话失效会标记为未通过。检查结束后自动关闭窗口。' : loginHint;
+    get('mode').disabled = busy;
+    if (get('mode').options) get('mode').options[0].disabled = selectedBrowser()==='bit';
+    get('export').hidden = !exporting();
+    get('export').disabled = !rows.length || importing || Boolean(lookup);
+    get('source-note').textContent = exporting() ? '支持账号文件或粘贴序号。CPA 需要对应邮箱，未匹配时请导入含邮箱的文件。' : checking() ? '支持导入账号文件或逐行粘贴浏览器序号。检查只使用当前窗口的登录状态。' : sourceNote;
+    get('hint').textContent = exporting() ? '单行或批量执行，组合时先 CPA 后 2FA。可导出当前名单的结果，或在最近账号任务里按批次、单行导出。' : checking() ? '只检查首页登录状态，未登录或会话失效会标记为未通过。检查结束后自动关闭窗口。' : loginHint;
     get('run').textContent = checking() ? '开始账号检查' : '执行';
-    get('stop').textContent = checking() ? '停止排队' : '停止等待';
-    get('stop').disabled = checking() ? !checkBatch || checkBatch.stopped : !controller;
+    get('stop').textContent = mode()!=='login' ? '停止排队' : '停止等待';
+    get('stop').disabled = mode()!=='login' ? !activeBatch || activeBatch.stopped : !controller;
     get('run').disabled = busy || lastRunnable < 0;
   }
   function showError(message) {
@@ -161,10 +175,11 @@ function setupAccounts() {
     get('error').hidden = false;
   }
   function load(accounts) {
+    unread.clear();
     const body = get('rows');
     body.replaceChildren();
     body.closest('.table-wrap').classList.toggle('scrollable',accounts.length>10);
-    rows = accounts.map(({serial,email,hasPassword,hasTwoFactor,hasQuickCode,lookupError,lookupOnStart},index)=>{
+    rows = accounts.map(({serial,email,hasPassword,hasTwoFactor,hasQuickCode,lookupError,lookupOnStart,mailAccess},index)=>{
       const tr = body.insertRow();
       tr.insertCell().textContent = index+1;
       tr.insertCell().textContent = serial || '按邮箱匹配';
@@ -186,17 +201,17 @@ function setupAccounts() {
       const actions = tr.insertCell();
       actions.className = 'row-actions';
       actions.append(button,continueButton);
-      // 两种操作共享名单，各自保存结果，登录完成的行仍然可以检查。
+      // 各模式共享名单，独立保存进度，结果始终绑定原始行。
       const results = {};
-      const row = {index,serial,email,lookupOnStart,button,continueButton,display() {
-        const {status,message} = results[checking()] || (lookupError ? {status:'unavailable',message:lookupError} : {status:'pending',message:'—'});
+      const row = {index,serial,email,mailAccess,output:{},lookupOnStart,button,continueButton,display() {
+        const {status,message} = results[mode()] || (lookupError ? {status:'unavailable',message:lookupError} : {status:'pending',message:'—'});
         row.status = state.dataset.status = status;
-        state.textContent = labels[status];
+        state.textContent = exporting() && status==='running' ? '执行中' : labels[status];
         detail.textContent = message;
         continueButton.title = checking() ? '从本行向下检查所有可用账号' : '从本行向下执行，跳过已完成和无法执行的行';
         button.textContent = checking() ? '单行检查' : '单行执行';
       },update(status,message) {
-        results[checking()] = {status,message};
+        results[mode()] = {status,message};
         row.display();
       }};
       row.display();
@@ -208,18 +223,65 @@ function setupAccounts() {
   function readSettings() {
     return JSON.parse(localStorage.getItem('gpt-upgrade-settings') || '{}');
   }
-  async function runChecks(queue,concurrency,settings) {
-    const submitted = queue.map(({index,serial,email})=>({__uiIndex:index,browserSerialNumber:serial,email}));
+  // 仅凭本批令牌读取结果。单行重试按原行号合并，空结果不覆盖已取得的另一项。
+  const unread = new Map();
+  let generation = 0;
+  async function readResults(batch) {
+    const queue = unread.get(batch);
+    if (!queue) return;
+    const finalRead = batch.finished;
+    const response = await fetch('/api/jobs/'+batch.jobId+'/results',{
+      headers:{Authorization:'Bearer '+batch.resultToken},cache:'no-store',redirect:'error'});
+    if (!response.ok) throw Error('账号结果读取失败，请保留本页并重试导出');
+    for (const item of await response.json()) {
+      const row = queue.get(item.index);
+      if (!row) continue;
+      for (const key of ['cpaJson','twoFactorKey']) {
+        // 导出和重试可能同时取回结果，较晚返回的旧批次不能覆盖较新的结果。
+        if (!item[key] || (row.output[key+'Version'] || 0)>batch.version) continue;
+        row.output[key]=item[key];
+        row.output[key+'Version']=batch.version;
+      }
+    }
+    if (finalRead) unread.delete(batch);
+  }
+  get('export').onclick = async ()=>{
+    const source = rows;
+    try {
+      for (const batch of unread.keys()) await readResults(batch);
+      if (rows!==source) return;
+      const records = source.map(({index,serial,email,output})=>[String(index+1),serial,email,
+        cpaStatusText(output),twoFactorStatusText(output),output.cpaJson||'',output.twoFactorKey||'']);
+      const {blob} = await buildAccountExcel(records);
+      saveBlob(blob,'账号结果_'+Date.now()+'.xlsx');
+    } catch (error) { showError(error.exportMessage || '导出失败，请保留本页并重试或查看账号历史'); }
+  };
+  async function runBatch(queue,concurrency,settings) {
+    const additionalOptions=tasks[mode()];
+    const withKey=additionalOptions.includes('2fa');
+    const missing=queue.find(row=>!row.email);
+    if (additionalOptions.includes('cpa') && missing) throw Error('第 '+(missing.index+1)+' 行缺少邮箱，请导入带邮箱的账号文件');
+    const submitted = queue.map(({index,serial,email,mailAccess})=>({__uiIndex:index,browserSerialNumber:serial,email,
+      ...(withKey && mailAccess ? {mailAccess} : {})}));
     const response = await fetch('/api/jobs',{method:'POST',headers:await historyHeaders(),redirect:'error',
       body:JSON.stringify({rows:submitted,concurrency,rechargeType:fileBrowser,...browserConnection(fileBrowser,settings),
-        purchase:false,additionalOptions:['accountCheck']})});
+        purchase:false,additionalOptions,...(withKey ? {verificationPassword:settings.verificationPassword || ''} : {})})});
     const result = await response.json();
-    if (!response.ok) throw Error(result.error || '账号检查启动失败');
-    checkBatch = result;
+    if (!response.ok) throw Error(result.error || '账号任务启动失败');
+    result.version=++generation;
+    activeBatch = result;
+    if (exporting()) {
+      unread.set(result,new Map(queue.map(row=>[row.index,row])));
+      for (const row of queue) {
+        if (withKey) delete row.output.twoFactorKeyArchived;
+        if (additionalOptions.includes('cpa')) row.output.cpaStatus='pending';
+        if (withKey) row.output.twoFactorStatus='pending';
+      }
+    }
     rememberHistoryRows(result.jobId,submitted);
     const pending = new Map(queue.map(row=>[row.index,row]));
     const statuses = {'已完成':'completed','失败':'failed','已取消':'stopped','执行中':'running','排队中':'queued'};
-    for (const row of queue) row.update('queued','等待检查');
+    for (const row of queue) row.update('queued','等待执行');
     refresh();
     // 读取原批次快照，避免快速结束的行在启动请求返回前已发完事件。
     try {
@@ -230,16 +292,34 @@ function setupAccounts() {
         for (const item of batch.rows) {
           const row = pending.get(item.index);
           if (!row) continue;
-          row.update(statuses[item.status] || 'failed',item.detail || item.status);
+          if (exporting()) {
+            if (additionalOptions.includes('cpa')) row.output.cpaStatus=item.cpaStatus || (item.finished?'failed':'pending');
+            if (withKey) {
+              row.output.twoFactorStatus=item.twoFactorStatus || (item.finished?'failed':'pending');
+              if (item.keyRecorded) row.output.twoFactorKeyArchived=true;
+              if (item.archiveFailed && !item.keyRecorded) row.output.twoFactorKeyArchived=false;
+            }
+          }
+          const detail = [item.detail || item.status];
+          if (item.finished && exporting()) {
+            if (additionalOptions.includes('cpa')) detail.push('CPA '+(item.cpaStatus==='completed'?'完成':'未完成'));
+            if (withKey) detail.push('2FA '+(item.twoFactorStatus==='already_enabled'?'原已启用':item.twoFactorStatus==='completed'?'完成':'未完成'));
+          }
+          row.update(statuses[item.status] || 'failed',detail.join(' · '));
           if (item.finished) pending.delete(item.index);
         }
         refresh();
         if (batch.status !== '执行中') break;
         await new Promise(resolve=>setTimeout(resolve,1000));
       }
-    } catch { throw Error('检查进度读取中断，请在最近账号检查中核对结果'); }
+      result.finished=true;
+    } catch { throw Error('进度读取中断，请在最近账号任务中核对结果'); }
     finally {
-      for (const row of pending.values()) row.update('failed','结果未确认，请查看检查记录');
+      for (const row of pending.values()) row.update('failed','结果未确认，请查看账号记录');
+      if (exporting()) {
+        try { await readResults(result); }
+        catch { throw Error('账号结果读取失败，请保留本页并重试导出'); }
+      }
     }
   }
   async function run(queue, concurrency=1) {
@@ -255,10 +335,10 @@ function setupAccounts() {
     const {signal} = controller;
     refresh();
     try {
-      if (checking()) {
-        try { await runChecks(pending,concurrency,settings); }
+      if (mode()!=='login') {
+        try { await runBatch(pending,concurrency,settings); }
         catch (error) { showError(error.message); }
-        finally { checkBatch = null; }
+        finally { activeBatch = null; }
         return;
       }
       const error = await runAccountQueue(pending,concurrency,{
@@ -280,6 +360,7 @@ function setupAccounts() {
     try {
       const type=selectedBrowser();
       const imported=await readAccountFile(file,globalThis.ExcelJS,type);
+      queryFailed=false;
       fileBrowser=type;
       load(imported);
       get('ids').value = '';
@@ -287,7 +368,12 @@ function setupAccounts() {
     } catch (error) { showError(error.message || '读取账号文件失败'); }
     finally { importing = false; refresh(); }
   };
-  get('ids').oninput = ()=>{
+  let queryFailed = false;
+  get('ids').oninput = ()=>queryIds(false);
+  get('requery').onclick = ()=>queryIds(true);
+  function queryIds(manual) {
+    if (controller || importing || (manual && (lookup || !queryFailed || selectedBrowser()!=='ads'))) return;
+    queryFailed = false;
     clearTimeout(lookupTimer);
     lookup?.abort();
     lookup = undefined;
@@ -316,17 +402,19 @@ function setupAccounts() {
     }
     const request = new AbortController();
     lookup = request;
-    get('filename').textContent = '正在按编号查询 AdsPower 环境…';
+    get('filename').textContent = '等待编号输入完成…';
     refresh();
-    // 连续编辑时只处理最后一次粘贴的列表，避免迟到响应覆盖新结果。
+    // 手输时等停顿 1.2 秒再整批查询，避免短暂停顿把半截编号发给 AdsPower。
     lookupTimer = setTimeout(async ()=>{
+      if (lookup !== request) return;
+      get('filename').textContent = '正在按编号查询 AdsPower 环境…';
       try {
         const {apiBase,apiKey} = readSettings();
         const response = await fetch('/api/accounts/lookup',{
           method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serials,apiBase,apiKey}),signal:request.signal,
         });
         const result = await response.json();
-        if (!response.ok) throw new Error(result.error || '查询编号失败');
+        if (!response.ok) throw Object.assign(Error(),{notice:result.error});
         if (lookup !== request) return;
         load(result.rows);
         const matched = result.rows.filter(row=>row.email).length;
@@ -334,7 +422,8 @@ function setupAccounts() {
       } catch (error) {
         if (lookup === request) {
           get('filename').textContent = 'AdsPower 环境查询未完成';
-          showError(error.message || '查询编号失败');
+          queryFailed=true;
+          showError(error.notice || '本地查询连接中断，请重新查询编号');
         }
       } finally {
         if (lookup === request) {
@@ -342,8 +431,8 @@ function setupAccounts() {
           refresh();
         }
       }
-    },350);
-  };
+    },manual ? 0 : 1200);
+  }
   function runFrom(index) {
     const concurrency = get('concurrency').valueAsNumber;
     if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 10) {
@@ -360,20 +449,20 @@ function setupAccounts() {
     refresh();
   };
   get('stop').onclick = async ()=>{
-    if (!checking()) return controller?.abort();
-    const batch = checkBatch;
+    if (mode()==='login') return controller?.abort();
+    const batch = activeBatch;
     if (!batch || batch.stopped) return;
     batch.stopped = true;
     refresh();
     try {
-      const response = await fetch('/api/account-checks/'+batch.jobId+'/stop',{method:'POST',headers:{Authorization:'Bearer '+batch.resultToken}});
+      const response = await fetch((checking()?'/api/account-checks/':'/api/account-tasks/')+batch.jobId+'/stop',{method:'POST',headers:{Authorization:'Bearer '+batch.resultToken}});
       if (!response.ok) throw Error();
     } catch {
-      if (checkBatch === batch) { batch.stopped=false; showError('停止检查排队失败'); refresh(); }
+      if (activeBatch === batch) { batch.stopped=false; showError('停止账号任务排队失败'); refresh(); }
     }
   };
   document.querySelector?.('#recharge-type')?.addEventListener('change',()=>{
-    if (selectedBrowser()==='bit') { get('mode').value='check'; rows.forEach(row=>row.display()); }
+    if (selectedBrowser()==='bit' && mode()==='login') { get('mode').value='check'; rows.forEach(row=>row.display()); }
     if (!supported()) get('filename').textContent='账号页请选择 AdsPower 或 MoreLogin';
     else if (rows.length && fileBrowser !== selectedBrowser()) get('filename').textContent='浏览器已切换，请重新粘贴序号或导入文件';
     else if (!rows.length) get('filename').textContent='尚未选择文件';

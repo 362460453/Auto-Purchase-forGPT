@@ -79,7 +79,7 @@ export async function loadRecentHistory() {
     const batches = await response.json();
     if (version !== current) return;
     for (const list of lists) {
-      const cards = batches.filter(batch=>(batch.title==='账号检查'?'check':batch.taskMode || 'purchase')===list.mode).slice(0,10).map(historyCard);
+      const cards = batches.filter(batch=>(batch.taskMode==='account'||batch.title==='账号检查'?'check':batch.taskMode || 'purchase')===list.mode).slice(0,10).map(historyCard);
       list.element.replaceChildren(...cards);
       if (!cards.length) list.element.textContent = '暂无任务记录';
     }
@@ -99,7 +99,7 @@ async function archiveRequest(id, action, index) {
   return response;
 }
 
-function saveBlob(blob, name) {
+export function saveBlob(blob, name) {
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
   link.download = name;
@@ -153,13 +153,13 @@ async function exportHistory(batch, selected, profile, single) {
     const rows = states.map(row=>[...detailCells(row),row.twoFactorKey || '',row.cpaJson || '']);
     const renewal = batch.taskMode === 'renewal';
     const {blob,imageCount,missingImages} = await buildHistoryExcel(summary,columns,rows,{
-      renewal,states,loadScreenshot:async number=>{
+      renewal,account:batch.taskMode==='account'||batch.title==='账号检查',states,loadScreenshot:async number=>{
         const response = await archiveRequest(batch.id,'image',number);
         return parseScreenshot(new Uint8Array(await response.arrayBuffer()));
       },
     });
     const stamp = time(batch.started).replace(/[/:]/g,'-').replace(' ','_');
-    saveBlob(blob,(batch.title==='账号检查'?'账号检查':renewal?'续费':'充值')+'记录_'+stamp+'_'+batch.id.slice(0,8)+(single?'_第'+(index+1)+'行':'')+'.xlsx');
+    saveBlob(blob,(batch.taskMode==='account'?'账号':batch.title==='账号检查'?'账号检查':renewal?'续费':'充值')+'记录_'+stamp+'_'+batch.id.slice(0,8)+(single?'_第'+(index+1)+'行':'')+'.xlsx');
     status.textContent = '已导出 '+states.length+' 条记录、'+imageCount+' 张截图'
       + (missingImages.length ? '，第 '+missingImages.map(n=>states[n-1].index+1).join('、')+' 行图片不可用' : '');
   } catch (error) {

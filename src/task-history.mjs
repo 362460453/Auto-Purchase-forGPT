@@ -41,7 +41,7 @@ export function createTaskHistory(events = []) {
       batch.started = event.timestamp;
       batch.archived = event.archived === true;
       if (['bit','morelogin'].includes(event.rechargeType)) batch.rechargeType = event.rechargeType;
-      if (event.taskMode === 'renewal') batch.taskMode = 'renewal';
+      if (['renewal','account'].includes(event.taskMode)) batch.taskMode = event.taskMode;
       batch.title = localizeHistoryText(event.historyTitle || message.split('已启动')[0] || '任务');
       batch.expected = Number(message.match(/已启动：\s*(\d+) 条/)?.[1] || 0);
       for (const item of event.historyRows || []) rowFor(item.index).serial = item.serial;
@@ -114,7 +114,7 @@ export function createTaskHistory(events = []) {
     const from = number('from',0), to = number('to',Number.MAX_SAFE_INTEGER), offset = number('offset',0);
     if (!['purchase','renewal','check'].includes(mode) || !(from<=to) || !Number.isSafeInteger(offset)) return null;
     const matches = ordered().filter(batch=>{
-      const kind = batch.title==='账号检查' ? 'check' : batch.taskMode || 'purchase';
+      const kind = batch.taskMode==='account' || batch.title==='账号检查' ? 'check' : batch.taskMode || 'purchase';
       const time = Date.parse(batch.started);
       return kind===mode && time>=from && time<=to;
     });

@@ -55,7 +55,7 @@ function persistedEvent(payload) {
     index: Number.isInteger(payload.index) ? payload.index : undefined,
     message: payload.message,
     ...(['bit','morelogin'].includes(payload.rechargeType) ? {rechargeType:payload.rechargeType} : {}),
-    ...(payload.taskMode === 'renewal' ? {taskMode:'renewal'} : {}),
+    ...(['renewal','account'].includes(payload.taskMode) ? {taskMode:payload.taskMode} : {}),
   };
   if (payload.type === 'row_payment_confirmed' || payload.paymentReviewRequired) {
     event.serialNumber = payload.serialNumber; event.subscriptionType = payload.subscriptionType;
@@ -347,8 +347,13 @@ async function handleRequest(request, response) {
           input.rows=input.rows.map(({mailAccess:_ignored,...row})=>row);
         }
       }
+      const options=additional?[input.option]:input.additionalOptions;
+      // 旧页面也不能再把账号操作排在扣款或账单任务之后。
+      if (options.some(key=>key==='cpa'||key==='2fa')) {
+        if (purchase || options.some(key=>key!=='cpa'&&key!=='2fa')) throw Error('CPA 和 2FA 已迁至账号页，请单独执行');
+        browserEvent.taskMode = 'account';
+      }
       if(!purchase){
-        const options=additional?[input.option]:input.additionalOptions;
         if(!options.length)throw new Error('请至少选择充值或一个附加功能');
         if(options.includes('cpa')&&taskRows.some(row=>!row.email))throw new Error('CPA 需要当前行邮箱');
         if(!additional)input.rows=taskRows.map((row,index)=>({[profileField]:row[profileField],email:row.email,__uiIndex:row.__uiIndex??index,
@@ -423,14 +428,14 @@ async function handleRequest(request, response) {
     send(response, 202, {stopped});
     return;
   }
-  const stopBatch = /^\/api\/(renewals|account-checks)\/([a-zA-Z0-9-]+)\/stop$/.exec(request.url);
+  const stopBatch = /^\/api\/(renewals|account-checks|account-tasks)\/([a-zA-Z0-9-]+)\/stop$/.exec(request.url);
   if (request.method === 'POST' && stopBatch) {
     const [,kind,jobId] = stopBatch;
-    const mode = kind === 'renewals' ? 'renewal' : 'accountCheck';
+    const mode = kind === 'renewals' ? 'renewal' : kind === 'account-tasks' ? 'account' : 'accountCheck';
     const job = jobs.get(jobId);
     const token = String(request.headers.authorization||'').replace(/^Bearer /,'');
     if (job?.taskMode !== mode || !privateResults.read(jobId,token)) {
-      send(response,404,{error:mode === 'renewal' ? '找不到正在执行的续费任务' : '找不到正在执行的账号检查'});
+      send(response,404,{error:mode === 'renewal' ? '找不到正在执行的续费任务' : '找不到正在执行的账号任务'});
       return;
     }
     job.stopped=true;

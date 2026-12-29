@@ -25,7 +25,7 @@
     <div class="choices shared-browser-choice">
       <label>使用浏览器（充值、续费、账号共用）<select id="recharge-type">
         <option value="ads" selected>AdsPower</option><option value="morelogin">MoreLogin</option>
-        <option value="bit">比特浏览器（充值、账号检查）</option><option value="google-incognito">谷歌无痕模式（仅充值页）</option>
+        <option value="bit">比特浏览器（充值、账号检查及导出）</option><option value="google-incognito">谷歌无痕模式（仅充值页）</option>
       </select></label>
       <a id="download-template" href="#">下载通用模板</a>
     </div>
@@ -44,12 +44,10 @@
         <label><input id="purchase-option" type="checkbox"> 充值</label>
         <label><input type="checkbox" name="additionalOptions" value="screenshot"> 截图</label>
         <label><input type="checkbox" name="additionalOptions" value="invoice"> 下载发票</label>
-        <label><input type="checkbox" name="additionalOptions" value="cpa"> 导出 CPA</label>
-        <label><input type="checkbox" name="additionalOptions" value="2fa"> 启用并导出 2FA</label>
       </fieldset>
       <div id="discovered-plans" class="discovered-plans" hidden></div>
       <div id="validation" class="validation" hidden></div>
-      <div id="task-list" class="task-list" hidden><div class="list-head"><h2>已导入任务</h2><div class="export-actions"><span id="task-count"></span><button id="export-results" class="secondary" type="button" disabled>导出 Excel</button></div></div><div id="task-table-wrap" class="table-wrap"><table><thead><tr><th id="profile-heading">AdsPower 编号</th><th>邮箱</th><th id="password-heading" hidden>密码</th><th>银行卡</th><th>有效期</th><th>CVV</th><th>Billing 地址</th><th>状态</th><th>2FA 状态</th><th>CPA 状态</th><th>发票状态</th><th>失败原因</th><th>操作</th><th>复制</th><th>截图</th></tr></thead><tbody id="task-body"></tbody></table></div>
+      <div id="task-list" class="task-list" hidden><div class="list-head"><h2>已导入任务</h2><div class="export-actions"><span id="task-count"></span><button id="export-results" class="secondary" type="button" disabled>导出 Excel</button></div></div><div id="task-table-wrap" class="table-wrap"><table><thead><tr><th id="profile-heading">AdsPower 编号</th><th>邮箱</th><th id="password-heading" hidden>密码</th><th>银行卡</th><th>有效期</th><th>CVV</th><th>Billing 地址</th><th>状态</th><th>发票状态</th><th>失败原因</th><th>操作</th><th>复制</th><th>截图</th></tr></thead><tbody id="task-body"></tbody></table></div>
         <input id="task-horizontal-scroll" type="range" min="0" max="0" value="0" disabled aria-label="左右滚动任务列表" aria-controls="task-table-wrap">
       </div>
       <div class="main-actions"><button id="start" disabled>启动所选任务 <span>↗</span></button><button id="retry-failed" class="secondary-action" disabled>重试</button><button id="stop-all" class="secondary-action" type="button" title="只停止未开始的排队任务；正在执行的行可点终止本行" disabled>停止排队</button></div>
@@ -86,7 +84,7 @@
     </section>
     <section id="account-panel" class="panel" aria-label="账号">
       <div class="choices">
-        <label>执行内容<select id="account-mode"><option value="login">账号登录</option><option value="check">账号检查</option></select></label>
+        <label>执行内容<select id="account-mode"><option value="login">账号登录</option><option value="check">账号检查</option><option value="cpa">导出 CPA</option><option value="2fa">启用并导出 2FA</option><option value="both">导出 CPA + 启用并导出 2FA</option></select></label>
         <label class="file-control">账号文件<input id="account-file" type="file" accept=".xlsx,.csv"></label>
         <label class="concurrency" for="account-concurrency">并发数<input id="account-concurrency" type="number" min="1" max="10" step="1" value="1"></label>
       </div>
@@ -94,12 +92,14 @@
       <label class="account-paste">或从 Excel 粘贴浏览器序号
         <textarea id="account-ids" rows="4" spellcheck="false" placeholder="每行一个编号"></textarea>
       </label>
+      <button id="account-requery" class="secondary" type="button" hidden>重新查询编号</button>
       <p id="account-source-note" class="dialog-note">AdsPower 粘贴后查询邮箱，MoreLogin 执行时读取环境绑定的邮箱。文件导入时，密码、双重验证和快速接码仅显示填写状态。</p>
       <p id="account-hint" class="dialog-note">请手动完成登录和验证。系统每秒检查一次，识别到登录头像后立即关闭对应窗口并标记完成。提前关窗会记为未通过。</p>
       <div id="account-error" role="alert" class="validation" hidden></div>
       <div class="main-actions">
         <button id="account-run" type="button" disabled>执行</button>
         <button id="account-stop" type="button" class="secondary" disabled>停止等待</button>
+        <button id="account-export" type="button" class="secondary" hidden>导出账号 Excel</button>
         <span id="account-summary" role="status"></span>
       </div>
       <div class="table-wrap">
@@ -109,7 +109,7 @@
         </table>
       </div>
       <section class="activity">
-        <div class="list-head"><h2>最近账号检查</h2><div class="choices"><button id="account-refresh" type="button" class="secondary">刷新</button><a href="/history-list.html?mode=check" target="_blank" rel="noopener">查看更多</a></div></div>
+        <div class="list-head"><h2>最近账号任务</h2><div class="choices"><button id="account-refresh" type="button" class="secondary">刷新</button><a href="/history-list.html?mode=check" target="_blank" rel="noopener">查看更多</a></div></div>
         <div id="recent-checks" class="recent-jobs">正在读取任务历史…</div>
       </section>
     </section>

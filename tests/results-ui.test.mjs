@@ -23,7 +23,7 @@ function uiFixture() {
   };
   element('#product').value = 'Pro';
   element('input[name="planAmount"]:checked').value = '200';
-  const options = [{name:'additionalOptions', value:'2fa', checked:true}];
+  const options = [{name:'additionalOptions', value:'screenshot', checked:true}];
   const reads = [];
   const context = vm.createContext({
     BROWSER_SERIAL_COLUMN, browserNames, connectionFor, moreLoginDefaultBase, setBrowserSelectionBusy(){},
@@ -94,7 +94,7 @@ test('导出错误恢复按钮且不泄露库错误里的凭据，私有结果�
   assert.equal(download(),undefined);
 });
 
-test('验证密码由本地设置保存，只传给 2FA，不写入结果 Excel，保留已有配置', async () => {
+test('验证密码由本地设置保存，充值页不发送，不写入结果 Excel，保留已有配置', async () => {
   const {context, handlers, elements} = uiFixture();
   let saved;
   context.localStorage = {getItem:()=>JSON.stringify({custom:'keep'}), setItem:(_key,value)=>{saved=JSON.parse(value);}};
@@ -106,7 +106,8 @@ test('验证密码由本地设置保存，只传给 2FA，不写入结果 Excel�
   context.fetch = async (_url,init) => {posted=JSON.parse(init.body);return{ok:true,json:async()=>({jobId:'fixture',resultToken:'token'})};};
   vm.runInContext("rows=[{adsPowerSerialNumber:'fixture',email:'fixture@example.invalid'}];rowStates.push({});",context);
   await vm.runInContext("startAdditional(0,'2fa')",context);
-  assert.equal(posted.verificationPassword,' fixture-password ');
+  assert.equal(posted,undefined);
+  await vm.runInContext("startAdditional(0,'invoice')",context);
   assert.equal('password' in posted.row,false);
   assert.ok(!vm.runInContext('JSON.stringify(buildResultsRows(rows,rowStates))',context).includes('fixture-password'));
   vm.runInContext('jobRunning=false',context);
@@ -133,21 +134,19 @@ test('AdsPower F 列 mailAccess 可选，旧五列按表头导入且忽略密码
   let posted;
   context.fetch = async (_url, init) => {posted = JSON.parse(init.body); return {ok:true, json:async () => ({jobId:'five', resultToken:'fixture'})};};
   await vm.runInContext('startJob(rows)', context);
-  assert.deepEqual(posted.rows[0], {...imported[0], __uiIndex:0});
+  const {mailAccess,...expected}=imported[0];
+  assert.deepEqual(posted.rows[0], {...expected, __uiIndex:0});
   assert.ok(!template.includes('password'));
 });
 
-test('F 列按当前行导入且只随该行 2FA 按钮请求发送，不进入截图请求或结果导出',async()=>{
+test('充值行不再启动 2FA，F 列不进入截图请求或结果导出',async()=>{
   const {context}=uiFixture();
   context.csv='adsPowerSerialNumber,email,cardNumber,expires_at,cvv,mailAccess\r\n14714,first@example.invalid,,,,first@example.invalid----fixture-a\r\n14715,second@example.invalid,,,,second@example.invalid----fixture-b';
   vm.runInContext("rows=csvRows(csv,'ads');rowStates.push({},{});renderRows()",context);
   let posted;
   context.fetch=async(_url,init)=>{if(init?.body){posted=JSON.parse(init.body);return{ok:true,json:async()=>({jobId:'fixture',resultToken:'fixture'})};}return{ok:true,json:async()=>[]};};
   await vm.runInContext("startAdditional(1,'2fa')",context);
-  assert.equal(posted.row.mailAccess,'second@example.invalid----fixture-b');
-  assert.equal(posted.row.adsPowerSerialNumber,'14715');
-  assert.ok(!JSON.stringify(posted).includes('fixture-a'));
-  vm.runInContext("jobRunning=false;rowStates[1].additionalRunning=''",context);
+  assert.equal(posted,undefined);
   await vm.runInContext("startAdditional(0,'screenshot')",context);
   assert.equal(posted.row.mailAccess,undefined);
   assert.ok(!vm.runInContext('JSON.stringify(buildResultsRows(rows,rowStates))',context).includes('----fixture'));
@@ -157,6 +156,7 @@ test('前端从对应批次私有接口取得 Key，完成事件不清空 Key，
   const {context, elements, reads} = uiFixture();
   vm.runInContext("rows = [{email:'fixture@example.invalid', password:'fixture', adsPowerSerialNumber:'fixture'}]; rowStates.push({});", context);
   await vm.runInContext('startJob(rows)', context);
+  vm.runInContext("rowStates[0].additionalOptions=['2fa']",context); // 旧任务结果兼容
   context.payload = {jobId:'fixture-job', index:0, type:'post_purchase_progress',
     twoFactorStatus:'pending', twoFactorKeyAvailable:true, twoFactorKeyArchived:true, message:'附加任务结果已更新'};
   vm.runInContext('events.onmessage({data:JSON.stringify(payload)})', context);
@@ -204,30 +204,16 @@ test('前端补取 CPA 保留已有 Key，结果不进入 DOM 日志且可离线
   assert.ok(vm.runInContext('JSON.stringify(buildResultsRows(rows, rowStates))', context).includes('fixture-access'));
 });
 
-test('独立 CPA 重试不传卡资料、不清空其他结果，失败保留旧秘密，成功替换当前 CPA', async () => {
-  const {context} = uiFixture();
-  vm.runInContext("rows = [{adsPowerSerialNumber:'paid',email:'fixture@example.invalid',password:'fixture',cardNumber:'MUST-NOT-SEND',billingCity:'MUST-NOT-SEND'}]; rowStates.push({status:'已完成',paymentConfirmed:true,jobId:'old',twoFactorKey:'old-key',cpaJson:'old-cpa',screenshotUrl:'/old.png'});",context);
-  let posted, remembered;
-  context.rememberHistoryRows = (id, rows) => { remembered = [id,rows[0].__uiIndex,rows[0].cardNumber]; };
-  context.fetch = async (url,init) => {
-    if (url === '/api/jobs/additional') { posted = JSON.parse(init.body); return {ok:true,json:async()=>({jobId:'extra',resultToken:'token'})}; }
-    return {ok:true,json:async()=>[{index:0,cpaJson:'new-cpa'}]};
-  };
+test('充值页没有账号操作入口，账号事件不覆盖同一行的付款状态', async () => {
+  const {context,elements}=uiFixture();
+  vm.runInContext("rows=[{}];rowStates.push({status:'执行中'});jobRunning=true;renderRows()",context);
+  assert.doesNotMatch(elements.get('#task-body').innerHTML,/data-additional="(cpa|2fa)"/);
+  context.payload={type:'additional_finished',taskMode:'account',index:0,additionalStatus:'failed'};
+  vm.runInContext('events.onmessage({data:JSON.stringify(payload)})',context);
+  assert.equal(vm.runInContext('rowStates[0].status',context),'执行中');
+  vm.runInContext('jobRunning=false',context);
+  context.fetch=async()=>assert.fail('不得提交 CPA');
   await vm.runInContext("startAdditional(0,'cpa')",context);
-  assert.deepEqual(remembered, ['extra',0,'MUST-NOT-SEND']);
-  assert.ok(!JSON.stringify(posted).includes('MUST-NOT-SEND'));
-  assert.ok(!('password' in posted.row));
-  context.payload={type:'additional_finished',jobId:'extra',index:0,option:'cpa',cpaStatus:'failed',cpaError:'授权未完成',cpaJsonAvailable:false};
-  vm.runInContext('events.onmessage({data:JSON.stringify(payload)})',context);
-  assert.equal(vm.runInContext('rowStates[0].cpaJson',context),'old-cpa');
-  assert.equal(vm.runInContext('rowStates[0].twoFactorKey',context),'old-key');
-  assert.equal(vm.runInContext('rowStates[0].screenshotUrl',context),'/old.png');
-  assert.equal(vm.runInContext('rowStates[0].status',context),'已完成');
-  context.payload={...context.payload,cpaStatus:'completed',cpaError:'',cpaJsonAvailable:true};
-  vm.runInContext('events.onmessage({data:JSON.stringify(payload)})',context);
-  await vm.runInContext('refreshPrivateResults()',context);
-  assert.equal(vm.runInContext('rowStates[0].cpaJson',context),'new-cpa');
-  assert.equal(vm.runInContext('canRetryRow(0)',context),false);
 });
 
 test('重新导入已付款窗口从待执行开始，本页忽略旧批次的付款事件', async () => {
@@ -405,7 +391,7 @@ test('确认付款立即完成主任务，仍可终止附加步骤，附加失�
     vm.runInContext('events.onmessage({data:JSON.stringify(payload)})',context);
   }
   const paidAt = '2026-12-07T01:00:00Z';
-  deliver('row_started',{additionalOptions:['screenshot','2fa']});
+  deliver('row_started',{additionalOptions:['screenshot','invoice']});
   assert.equal(vm.runInContext('rowStates[0].status',context),'执行中');
   deliver('row_payment_confirmed',{timestamp:paidAt});
   assert.match(elements.get('#task-body').innerHTML, /<td>已完成<\/td>/);
@@ -419,11 +405,11 @@ test('确认付款立即完成主任务，仍可终止附加步骤，附加失�
   deliver('row_succeeded',{screenshotStatus:'failed',screenshotError:'截图超时',timestamp:'2026-12-07T01:10:00Z'});
   assert.match(elements.get('#task-body').innerHTML, /截图超时/);
   assert.equal(vm.runInContext('canStopRow(0)',context),false);
-  deliver('additional_started',{option:'2fa',paymentConfirmed:true});
+  deliver('additional_started',{option:'invoice',paymentConfirmed:true});
   assert.match(elements.get('#task-body').innerHTML, /<td>已完成<\/td>/);
-  deliver('additional_finished',{option:'2fa',twoFactorStatus:'failed',twoFactorError:'验证未完成',timestamp:'2026-12-07T01:11:00Z'});
+  deliver('additional_finished',{option:'invoice',invoiceStatus:'failed',invoiceError:'发票未完成',timestamp:'2026-12-07T01:11:00Z'});
   assert.equal(vm.runInContext('rowStates[0].completedAt',context),paidAt);
-  assert.match(elements.get('#task-body').innerHTML, /验证未完成/);
+  assert.match(elements.get('#task-body').innerHTML, /发票未完成/);
   assert.match(elements.get('#task-body').innerHTML, /<td>已完成<\/td>/);
 });
 

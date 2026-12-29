@@ -1,7 +1,7 @@
 import {historyCard} from './task-history.js';
 
 const mode = new URLSearchParams(location.search).get('mode');
-const titles = {purchase:'充值及附加任务',renewal:'续费任务',check:'账号检查'};
+const titles = {purchase:'充值及附加任务',renewal:'续费任务',check:'账号任务'};
 const title = document.querySelector('#title');
 const form = document.querySelector('#filter');
 const summary = document.querySelector('#summary');

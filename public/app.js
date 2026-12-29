@@ -1,5 +1,5 @@
 import { loadRecentHistory, scheduleHistoryRefresh, rememberHistoryRows, historyHeaders } from './task-history.js';
-import { twoFactorStatusText, cpaStatusText, invoiceStatusText } from './task-export.js';
+import { invoiceStatusText } from './task-export.js';
 import { buildResultsExcel } from './task-excel.js';
 import { parseCsv } from './csv.js';
 import { BROWSER_SERIAL_COLUMN, browserNames, browserConnection as connectionFor, moreLoginDefaultBase, setBrowserSelectionBusy } from './browser-selection.js';
@@ -126,7 +126,7 @@ function billingAddressText(row) {
     .join(', ');
 }
 function purchaseSelected() { return $('#purchase-option')?.checked !== false; }
-function selectedAdditionalOptions() { return [...document.querySelectorAll('input[name="additionalOptions"]:checked')].map(input=>input.value); }
+function selectedAdditionalOptions() { return [...document.querySelectorAll('input[name="additionalOptions"]:checked')].map(input=>input.value).filter(value=>Object.hasOwn(additionalLabels,value)); }
 function hasExecutionSelection() { return purchaseSelected() || selectedAdditionalOptions().length>0; }
 
 function canRetryRow(index) {
@@ -182,7 +182,7 @@ function startFromRow(index) {
     .filter((row) => canRetryRow(row.__uiIndex));
   return startJob(taskRows);
 }
-const additionalLabels = {screenshot:'截图', invoice:'下载发票', cpa:'CPA', '2fa':'2FA'};
+const additionalLabels = {screenshot:'截图', invoice:'下载发票'};
 function profileField() { return rechargeType === 'google-incognito' ? 'adsPowerSerialNumber' : csvColumns[rechargeType][0]; }
 function browserConnection() { return connectionFor(rechargeType,settings); }
 function canRunAdditional(index) {
@@ -196,7 +196,7 @@ function renderRows() {
   $('#profile-heading').textContent = rechargeType === 'bit' ? '比特窗口 ID / 序号' : rechargeType === 'morelogin' ? 'MoreLogin 序号' : 'AdsPower 编号';
   $('#task-body').innerHTML = rows.map((row, index) => {
     const state = rowStates[index] || {};
-    const reason = state.reason || [state.screenshotError, state.invoiceError, state.cpaError, state.twoFactorError].filter(Boolean).join('；');
+    const reason = state.reason || [state.screenshotError, state.invoiceError].filter(Boolean).join('；');
     const reasonAttr = reason ? ` class="reason-cell" data-reason="${escapeHtml(reason)}" title="单击放大"` : '';
     const retryDisabled = canRetryRow(index) ? '' : ' disabled';
     const continueDisabled = canContinueFromRow(index) ? '' : ' disabled';
@@ -212,11 +212,11 @@ function renderRows() {
     const status = state.rowStopRequested && !state.paymentConfirmed ? '终止中…'
       : state.status || '待执行';
     const profileText = row[profileField()] || (rechargeType === 'bit' ? '按邮箱匹配' : '');
-    return `<tr><td>${escapeHtml(profileText)}</td><td>${escapeHtml(row.email)}</td>${passwordCell}<td>${escapeHtml(row.cardNumber)}</td><td>${escapeHtml(row.expires_at)}</td><td>${escapeHtml(row.cvv)}</td><td title="${escapeHtml(billingAddressText(row))}">${escapeHtml(billingAddressText(row))}</td><td>${escapeHtml(status)}</td><td>${escapeHtml(twoFactorStatusText(state))}</td><td>${escapeHtml(cpaStatusText(state))}</td><td>${escapeHtml(invoiceStatusText(state))}${state.invoiceFileName ? `<button type="button" class="secondary" data-save-invoice="${index}">保存发票</button>` : ''}</td><td${reasonAttr}>${escapeHtml(reason)}</td><td class="row-actions"><button type="button" class="row-retry" title="按当前执行选项重试本行" data-retry-index="${index}"${retryDisabled}>重试</button><button type="button" class="row-continue" data-continue-index="${index}" title="从本行往下执行所选任务"${continueDisabled}>从本行继续</button>${stopButton}${additionalButtons}</td><td><button type="button" class="row-copy" data-copy-screenshot="${escapeHtml(state.screenshotUrl || '')}"${copyDisabled}>复制</button></td><td>${screenshot}</td></tr>`;
+    return `<tr><td>${escapeHtml(profileText)}</td><td>${escapeHtml(row.email)}</td>${passwordCell}<td>${escapeHtml(row.cardNumber)}</td><td>${escapeHtml(row.expires_at)}</td><td>${escapeHtml(row.cvv)}</td><td title="${escapeHtml(billingAddressText(row))}">${escapeHtml(billingAddressText(row))}</td><td>${escapeHtml(status)}</td><td>${escapeHtml(invoiceStatusText(state))}${state.invoiceFileName ? `<button type="button" class="secondary" data-save-invoice="${index}">保存发票</button>` : ''}</td><td${reasonAttr}>${escapeHtml(reason)}</td><td class="row-actions"><button type="button" class="row-retry" title="按当前执行选项重试本行" data-retry-index="${index}"${retryDisabled}>重试</button><button type="button" class="row-continue" data-continue-index="${index}" title="从本行往下执行所选任务"${continueDisabled}>从本行继续</button>${stopButton}${additionalButtons}</td><td><button type="button" class="row-copy" data-copy-screenshot="${escapeHtml(state.screenshotUrl || '')}"${copyDisabled}>复制</button></td><td>${screenshot}</td></tr>`;
   }).join('');
   $('#export-results').disabled = rows.length === 0 || exportRunning;
   $('#export-results').textContent = exportRunning ? '正在导出…' : '导出 Excel';
-  for (const control of document.querySelectorAll('#purchase-option, #csv-file, #concurrency, input[name=planAmount], input[name=multiplier], input[name=additionalOptions]')) control.disabled = jobRunning || (control.id==='purchase-option'&&!fingerprint) || (['planAmount','multiplier'].includes(control.name)&&!purchaseSelected()) || (control.name === 'additionalOptions' && ['invoice', 'cpa', '2fa'].includes(control.value) && !fingerprint);
+  for (const control of document.querySelectorAll('#purchase-option, #csv-file, #concurrency, input[name=planAmount], input[name=multiplier], input[name=additionalOptions]')) control.disabled = jobRunning || (control.id==='purchase-option'&&!fingerprint) || (['planAmount','multiplier'].includes(control.name)&&!purchaseSelected()) || (control.name === 'additionalOptions' && control.value === 'invoice' && !fingerprint);
   $('#task-count').textContent = `${rows.length} 条`;
   $('#task-table-wrap').classList.toggle('scrollable', rows.length > 10);
   $('#task-list').hidden = rows.length===0; $('#start').disabled = jobRunning || !hasExecutionSelection() || rows.length === 0 || !rows.some((_, index) => canRetryRow(index)); $('#retry-failed').disabled = jobRunning || retryIndexes().length === 0; $('#stop-all').disabled = !jobRunning || stopRequested;
@@ -289,7 +289,7 @@ $('#recharge-type').addEventListener('change', (event) => {
   const incognito = rechargeType === 'google-incognito';
   if (incognito) $('#purchase-option').checked = true;
   for (const option of document.querySelectorAll('input[name=additionalOptions]')) {
-    option.disabled = ['invoice', 'cpa', '2fa'].includes(option.value) && incognito;
+    option.disabled = option.value === 'invoice' && incognito;
     if (option.disabled) option.checked = false;
   }
   $('#ads-plan-options').hidden = incognito;
@@ -411,7 +411,7 @@ events.onmessage = (event) => {
     warning.hidden = false;
     warning.textContent = '第 ' + (payload.index + 1) + ' 行历史保存异常，请保留原页面并立即导出结果。';
   }
-  if (payload.taskMode === 'accountCheck') return;
+  if (payload.taskMode === 'accountCheck' || payload.taskMode === 'account') return;
   if (payload.taskMode === 'renewal') {
     document.dispatchEvent(new CustomEvent('renewal-event',{detail:payload}));
     return;
@@ -679,10 +679,7 @@ async function startAdditional(index, option) {
   renderRows();
   try {
     const response = await fetch('/api/jobs/additional', {method:'POST', headers:await historyHeaders(), redirect:'error',
-      body:JSON.stringify({option, rechargeType, row:{[profileField()]:row[profileField()], email:row.email, __uiIndex:index,
-        ...(option==='2fa'&&row.mailAccess?{mailAccess:row.mailAccess}:{})},
-        ...browserConnection(),
-        ...(option==='2fa'?{verificationPassword:settings.verificationPassword}:{})})});
+      body:JSON.stringify({option, rechargeType, row:{[profileField()]:row[profileField()], email:row.email, __uiIndex:index}, ...browserConnection()})});
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || '附加任务启动失败');
     activeResultAccess = {jobId:body.jobId, resultToken:body.resultToken};
@@ -720,12 +717,10 @@ async function startJob(taskRows) {
   // 只执行附加功能时不传卡资料或 Billing 地址，后台也再次剔除；不把所选充值金额当成已订阅套餐。
   const fingerprint = rechargeType !== 'google-incognito';
   const idField = profileField();
-  const purchaseRows = fingerprint&&!additionalOptions.includes('2fa')
+  const purchaseRows = fingerprint
     ? taskRows.map(({mailAccess:_ignored,...row})=>row) : taskRows;
-  const input={rows:purchase?purchaseRows:taskRows.map(row=>({[idField]:row[idField],email:row.email,__uiIndex:row.__uiIndex,
-    ...(additionalOptions.includes('2fa')&&row.mailAccess?{mailAccess:row.mailAccess}:{})})),
+  const input={rows:purchase?purchaseRows:taskRows.map(row=>({[idField]:row[idField],email:row.email,__uiIndex:row.__uiIndex})),
     purchase,concurrency:Number($('#concurrency').value),rechargeType,additionalOptions,...browserConnection(),
-    ...(fingerprint&&additionalOptions.includes('2fa')?{verificationPassword:settings.verificationPassword}:{}),
     ...(purchase?{product:$('#product').value,...selectedPlan()}:{})};
   jobRunning = true;
   stopRequested = false;

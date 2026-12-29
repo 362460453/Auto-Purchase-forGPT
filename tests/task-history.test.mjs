@@ -132,3 +132,11 @@ test('三类常用历史合计 100 批，超限历史可按时间和类型分页
   assert.equal(search('mode=no'),null);
   assert.equal(history.get('batch-0',active).id,'batch-0');
 });
+
+test('迁移后账号导出归入账号历史，之前的同名独立任务留在原分类',()=>{
+  const history=createTaskHistory(['old','new'].map(jobId=>({jobId,type:'job_started',historyTitle:'CPA、2FA',
+    timestamp:'2026-12-01T00:00:00Z',...(jobId==='new'?{taskMode:'account'}:{})})));
+  const ids=mode=>history.search(new Set(),new URLSearchParams({mode})).items.map(item=>item.id);
+  assert.deepEqual(ids('check'),['new']);
+  assert.deepEqual(ids('purchase'),['old']);
+});
