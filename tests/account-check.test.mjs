@@ -11,14 +11,15 @@ import {createTaskHistory} from '../src/task-history.mjs';
 const source = (await readFile(new URL('../src/automation/gpt-upgrade.mjs',import.meta.url),'utf8'))
   .replace(/^import .*;$/gm,'').replace(/^export /gm,'');
 
-function inspect({profile=true,dialog='',button='',text='',url='https://chatgpt.com/',hidden=false}={}) {
+function inspect({expiredForm=false,readyState='complete',checkOnly=true,profile=true,dialog='',button='',text='',url='https://chatgpt.com/',hidden=false}={}) {
   const node = innerText=>({innerText,getAttribute:()=>null,closest:()=>null,
     getBoundingClientRect:()=>({width:100,height:40,left:0,top:10,right:100,bottom:50})});
   const context={location:new URL(url),innerWidth:1000,innerHeight:800,getComputedStyle:()=>({visibility:hidden?'hidden':'visible'}),
-    document:{body:{innerText:text},readyState:'complete',visibilityState:'visible',
-      querySelectorAll:selector=>selector.startsWith('dialog') && dialog ? [node(dialog)] :
+    document:{body:{innerText:text},readyState,visibilityState:'visible',
+      querySelectorAll:selector=>selector==='form[data-testid="modal-expired-session"]' && expiredForm ? [node('')] :
+        selector.startsWith('dialog') && dialog ? [node(dialog)] :
         selector.startsWith('button') && button ? [node(button)] : []}};
-  return vm.runInNewContext('('+login.inspectLoginPage+')('+JSON.stringify(login.LOGIN_SELECTORS)+','+profile+',true)',context);
+  return vm.runInNewContext('('+login.inspectLoginPage+')('+JSON.stringify(login.LOGIN_SELECTORS)+','+profile+','+checkOnly+')',context);
 }
 
 test('重新登录和会话失效优先于头像，普通提示、隐藏弹窗和历史聊天不误判',()=>{
@@ -37,6 +38,20 @@ test('重新登录和会话失效优先于头像，普通提示、隐藏弹窗�
   assert.equal(login.loginStateKind(inspect({profile:false})),'loading');
   assert.equal(login.loginStateKind(inspect({url:'https://example.invalid/'})),'loading');
   assert.equal(login.loginStateKind(inspect({url:'https://chatgpt.com/settings/account'})),'loading');
+});
+
+test('15507 失效表单优先于残留头像和加载状态，隐藏表单不误判',()=>{
+  for (const readyState of ['loading','complete']) {
+    const state=inspect({expiredForm:true,readyState});
+    assert.equal(state.home,false);
+    assert.equal(login.loginStateKind(state),'error');
+    assert.throws(()=>login.assertLoginState(state),{code:'session_expired'});
+  }
+  assert.equal(inspect({dialog:'Your session has expired'}).error,'session_expired');
+  assert.equal(inspect({expiredForm:true,hidden:true}).error,'');
+  assert.equal(inspect({expiredForm:true,checkOnly:false}).error,'');
+  assert.equal(inspect({expiredForm:true,url:'https://example.invalid/'}).error,'');
+  assert.equal(inspect({text:'Your session has expired'}).error,'');
 });
 
 test('账号检查仅允许独立执行，充值、混合勾选、无痕模式都不能启动',()=>{
@@ -68,7 +83,7 @@ test('只打开首页，未登录和迟到的失效弹窗判失败，慢加载�
       assert.match(expression,/inspectLoginPage/);
       const read=++reads[page.port];
       if (page.port===0) return inspect({profile:read>3});
-      if (page.port===1) return inspect({dialog:read===3?'Session expired':''});
+      if (page.port===1) return inspect({expiredForm:read===3});
       return inspect({button:'Log in',profile:false});
     };
     const rows=[0,1,2,3].map(i=>({adsPowerSerialNumber:String(i),bitBrowserId:String(i),__uiIndex:i+7,

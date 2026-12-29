@@ -54,6 +54,12 @@ export function inspectLoginPage(selectors, hasProfileMenu = false, checkOnly = 
   const editable = (selector) => [...document.querySelectorAll(selector)]
     .some((node) => visible(node) && !node.disabled && !node.readOnly);
   const normalize = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+  // 15507 的失效弹窗标题是普通 div。表单可见时立即判失败，不等页面就绪或背景头像消失。
+  if (checkOnly && location.origin === 'https://chatgpt.com' &&
+      [...document.querySelectorAll('form[data-testid="modal-expired-session"]')].some(visible)) {
+    return {origin:location.origin,path:location.pathname,ready:document.readyState !== 'loading',
+      home:false,error:'session_expired'};
+  }
   const body = normalize(document.body?.innerText);
   const buttons = [...document.querySelectorAll('button,a,[role="button"]')].filter(visible);
   const label = (node) => normalize(node.innerText || node.textContent || node.getAttribute('aria-label'));
