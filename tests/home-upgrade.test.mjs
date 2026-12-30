@@ -97,3 +97,21 @@ test('右上角入口重绘消失后，重新确认账号旁按钮稳定才点�
   assert.deepEqual(events.map(e=>e.type),['mouseMoved','mousePressed','mouseReleased']);
   assert.ok(events.every(e=>e.x===218 && e.y===708));
 });
+
+test('16288 同时出现两个 Claim offer，稳定后只点左下角 Free 账号行',async()=>{
+  const row={innerText:'示例\nFree\nClaim offer',closest:()=>true};
+  const offer=options=>button('Claim offer',182,694,{row,...options});
+  const top=button('Claim offer',1042,9);
+  for (const nodes of [[top,offer()],[offer(),top],[offer()]]) {
+    assert.equal(inspect(nodes).upgradeEntry.region,'account-row');
+  }
+  assert.equal(inspect([top,offer({covered:true})]).upgradeEntry.region,'top-right');
+  assert.equal(inspect([offer(),topRight()]).upgradeEntry.text,'Upgrade');
+  assert.equal(inspect([offer({menu:true}),button('Claim free offer',1042,9)]).upgradeEntry,null);
+  const ctx=fixture(),events=[];
+  ctx.evaluate=async(_,expr)=>vm.runInNewContext(expr,home([top,offer()]));
+  const page={command:async(name,params)=>{assert.equal(name,'Input.dispatchMouseEvent');events.push(params);}};
+  await ctx.clickExactText(page,'Claim offer',{readPoint:()=>ctx.readHomeUpgradeEntry(page),waitForPageLoad:false});
+  assert.deepEqual(events.map(e=>e.type),['mouseMoved','mousePressed','mouseReleased']);
+  assert.ok(events.every(e=>e.x===218 && e.y===708));
+});

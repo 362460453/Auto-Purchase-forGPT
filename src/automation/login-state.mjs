@@ -85,21 +85,25 @@ export function inspectLoginPage(selectors, hasProfileMenu = false, checkOnly = 
       const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
       if (x < 0 || x >= innerWidth || y < 0 || y >= innerHeight || !node.contains(document.elementFromPoint(x,y))) continue;
       const topRight = rect.left > innerWidth * 0.55 && rect.top < Math.min(220, innerHeight * 0.35);
+      // 同一首页可能同时显示两个 Claim offer，按位置分别判断唯一性。账号检查仍沿用原判据。
+      const claim = /^(Claim offer|获取优惠)$/.test(text);
       let region;
-      if (/^(Claim offer|获取优惠)$/.test(text)) region = 'any';
+      if (claim && checkOnly) region = 'any';
       else if (topRight) region = 'top-right';
-      else {
-        if (text !== 'Upgrade' || rect.left >= Math.min(420, innerWidth * 0.45) || rect.bottom < innerHeight - 96) continue;
+      else if ((claim || text === 'Upgrade') && rect.left < Math.min(420, innerWidth * 0.45) && rect.bottom >= innerHeight - 96) {
         const row = node.closest('.sidebar-item');
         if (!row?.closest('#app-shell-sidebar,aside') || !/(?:\bFree\b|免费版)/i.test(row.innerText)) continue;
         region = 'account-row';
-      }
+      } else if (claim) region = 'any';
+      else continue;
       entries.push({text, region, point:{x,y}});
     }
     const unique = matches => matches.length === 1 ? matches[0] : null;
     return unique(entries.filter(item => item.region === 'top-right' && item.text === 'Upgrade'))
-      || unique(entries.filter(item => item.region === 'account-row'))
-      || unique(entries.filter(item => item.region === 'top-right' && item.text !== 'Upgrade'))
+      || unique(entries.filter(item => item.region === 'account-row' && item.text === 'Upgrade'))
+      || unique(entries.filter(item => item.region === 'account-row' && item.text !== 'Upgrade'))
+      || unique(entries.filter(item => item.region === 'top-right' && /^(Free offer|免费优惠)$/.test(item.text)))
+      || unique(entries.filter(item => item.region === 'top-right' && /^(Claim offer|获取优惠)$/.test(item.text)))
       || unique(entries.filter(item => item.region === 'any'));
   };
   const upgradeEntry = readUpgradeEntry();
